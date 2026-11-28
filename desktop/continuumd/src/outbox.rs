@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use continuum_proto::message::{FileMeta, ShareAccept, ShareOffer};
 use ring::digest::{Context, SHA256};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::io::Read;
+
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::transfer::MAX_FILES;
 
@@ -18,6 +21,8 @@ pub const MAX_ATTEMPTS: u32 = 5;
 const JOB_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Big reads and writes keep a fast link busy with fewer system calls.
 const CHUNK: usize = 1 << 20;
+/// Chunks in flight between the file reader and the socket.
+const BUFFERS: usize = 4;
 
 struct Job {
     device_id: String,
@@ -207,20 +212,39 @@ async fn send_files<W: AsyncWrite + Unpin>(
     out: &mut W,
     track: &crate::activity::Handle,
 ) -> Result<u64, String> {
-    let mut buf = vec![0u8; CHUNK];
     let mut sent = 0u64;
     for ((path, meta), &offset) in paths.iter().zip(files).zip(offsets) {
-        let mut f = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| format!("{}: {e}", meta.name))?;
-        let mut hash = Context::new(&SHA256);
-        let mut pos = 0u64;
-        loop {
-            let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
+        // Reading and SHA-256 run on their own thread so the socket never waits for the hash
+        // (slower than TLS on CPUs without SHA instructions). Buffers circulate in a small pool.
+        let (full_tx, mut full_rx) = mpsc::channel::<(Vec<u8>, usize)>(BUFFERS);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(BUFFERS);
+        for _ in 0..BUFFERS {
+            let _ = free_tx.try_send(vec![0u8; CHUNK]);
+        }
+        let (path, name, size) = (path.clone(), meta.name.clone(), meta.size);
+        let reader = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut f = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+            let mut hash = Context::new(&SHA256);
+            let mut pos = 0u64;
+            // Err: the socket side stopped; nothing more to do.
+            while let Ok(mut buf) = free_rx.recv() {
+                let n = f.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                pos += n as u64;
+                if full_tx.blocking_send((buf, n)).is_err() || pos > size {
+                    break;
+                }
             }
-            hash.update(&buf[..n]);
+            if pos != size {
+                return Err(format!("{name} changed while sending"));
+            }
+            Ok(hash.finish())
+        });
+        let mut pos = 0u64;
+        while let Some((buf, n)) = full_rx.recv().await {
             // Bytes the phone already has are only hashed.
             let skip = offset.saturating_sub(pos).min(n as u64) as usize;
             if n > skip {
@@ -231,14 +255,10 @@ async fn send_files<W: AsyncWrite + Unpin>(
                 track.add((n - skip) as u64);
             }
             pos += n as u64;
-            if pos > meta.size {
-                break;
-            }
+            let _ = free_tx.send(buf);
         }
-        if pos != meta.size {
-            return Err(format!("{} changed while sending", meta.name));
-        }
-        out.write_all(hash.finish().as_ref())
+        let digest = reader.await.map_err(|e| e.to_string())??;
+        out.write_all(digest.as_ref())
             .await
             .map_err(|e| e.to_string())?;
     }

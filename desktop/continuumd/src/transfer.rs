@@ -25,6 +25,8 @@ const TOKEN_TTL: Duration = Duration::from_secs(60);
 pub const CHECKPOINT_BYTES: u64 = 8 << 20;
 /// Big reads and writes keep a fast link busy with fewer system calls.
 const CHUNK: usize = 1 << 20;
+/// Chunks in flight between the network reader and the disk writer.
+const BUFFERS: usize = 4;
 /// Keep this much disk free after a transfer.
 const DISK_RESERVE: u64 = 256 << 20;
 /// Unfinished transfers can be resumed for a day, then their partial files are deleted.
@@ -322,46 +324,83 @@ impl Transfers {
             .truncate(false)
             .open(&part_path)
             .map_err(io)?;
-        // Re-hash what we already have, then continue exactly where the verified data ends.
         part.set_len(offset).map_err(io)?;
-        let mut hash = Context::new(&SHA256);
-        let mut buf = vec![0u8; CHUNK];
-        let mut left = offset;
-        while left > 0 {
-            let n = part
-                .read(&mut buf[..(left.min(CHUNK as u64) as usize)])
-                .map_err(io)?;
-            if n == 0 {
-                return Err("partial file shrank".into());
-            }
-            hash.update(&buf[..n]);
-            left -= n as u64;
-        }
-        part.seek(SeekFrom::Start(offset)).map_err(io)?;
 
-        let mut done = offset;
-        let mut since_checkpoint = 0u64;
-        while done < size {
-            let want = (size - done).min(CHUNK as u64) as usize;
-            let n = stream
-                .read(&mut buf[..want])
-                .await
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                part.sync_data().map_err(io)?;
-                checkpoint(&meta_path, size, done)?;
-                return Err("connection closed mid-transfer".into());
+        // Disk writes and SHA-256 run on their own thread, so the network read never waits for
+        // them (the hash alone is slower than TLS on CPUs without SHA instructions). A small pool
+        // of buffers moves between the two sides; nothing is allocated per chunk.
+        let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(BUFFERS);
+        let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(BUFFERS);
+        for _ in 0..BUFFERS {
+            let _ = free_tx.try_send(vec![0u8; CHUNK]);
+        }
+        let worker_meta = meta_path.clone();
+        let worker = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            // Re-hash what we already have, then continue exactly where the verified data ends.
+            let mut hash = Context::new(&SHA256);
+            let mut buf = vec![0u8; CHUNK];
+            let mut left = offset;
+            while left > 0 {
+                let n = part
+                    .read(&mut buf[..(left.min(CHUNK as u64) as usize)])
+                    .map_err(io)?;
+                if n == 0 {
+                    return Err("partial file shrank".to_owned());
+                }
+                hash.update(&buf[..n]);
+                left -= n as u64;
             }
-            part.write_all(&buf[..n]).map_err(io)?;
-            hash.update(&buf[..n]);
-            done += n as u64;
+            drop(buf);
+            part.seek(SeekFrom::Start(offset)).map_err(io)?;
+            let mut done = offset;
+            let mut since_checkpoint = 0u64;
+            for (buf, n) in full_rx {
+                part.write_all(&buf[..n]).map_err(io)?;
+                hash.update(&buf[..n]);
+                done += n as u64;
+                since_checkpoint += n as u64;
+                if since_checkpoint >= CHECKPOINT_BYTES {
+                    part.sync_data().map_err(io)?;
+                    checkpoint(&worker_meta, size, done)?;
+                    since_checkpoint = 0;
+                }
+                let _ = free_tx.blocking_send(buf);
+            }
+            Ok((part, hash, done))
+        });
+
+        let mut queued = offset;
+        let mut stopped = None;
+        while queued < size {
+            // None: the writer stopped early; its error is collected below.
+            let Some(mut buf) = free_rx.recv().await else {
+                break;
+            };
+            let want = (size - queued).min(CHUNK as u64) as usize;
+            let n = match stream.read(&mut buf[..want]).await {
+                Ok(0) => {
+                    stopped = Some("connection closed mid-transfer".to_owned());
+                    break;
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    stopped = Some(e.to_string());
+                    break;
+                }
+            };
+            if full_tx.send((buf, n)).is_err() {
+                break;
+            }
+            queued += n as u64;
             track.add(n as u64);
-            since_checkpoint += n as u64;
-            if since_checkpoint >= CHECKPOINT_BYTES {
-                part.sync_data().map_err(io)?;
-                checkpoint(&meta_path, size, done)?;
-                since_checkpoint = 0;
-            }
+        }
+        drop(full_tx);
+        let (part, hash, done) = worker.await.map_err(|e| e.to_string())??;
+        if done < size {
+            // Keep what arrived so the next attempt resumes from here.
+            part.sync_data().map_err(io)?;
+            checkpoint(&meta_path, size, done)?;
+            return Err(stopped.unwrap_or_else(|| "connection closed mid-transfer".into()));
         }
         let mut expected = [0u8; 32];
         stream
