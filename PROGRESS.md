@@ -3,7 +3,10 @@
 > Read this first in every session. Update it before ending a session.
 
 ## Current
-- **Milestone:** v0.5.13 (27 November 2026): cleared transfer notifications come back (one, while
+- **Milestone:** v0.5.14 (6 December 2026): Messages in step with the phone (chats deleted,
+  archived or trashed on the phone disappear on the computer; a gone open chat closes; no auto-jump
+  to another chat on reloads), small compose icon, new message by name or number. Before that
+  v0.5.13 (27 November 2026): cleared transfer notifications come back (one, while
   the transfer runs), real speed (last 3 s) on computer and phone, re-pairing with a computer that
   still knows the phone, no share target for a replaced computer. Before that v0.5.12 (15 November 2026): a reply from the computer clears the phone's copy
   too; content-based reply echo (a quick answer still pops up); resume-race fix. Before that v0.5.11: instant start at login (no greeter daemon, gallery
@@ -21,8 +24,11 @@
   key env vars (see CLAUDE.local.md); deb: first 41 lines of packaging/build-packages.sh.
 - **Distro test (resumable):** serve a local site first (`/data2/vms/continuum-test/site`, built with packaging/build-packages.sh + build-repos.sh + website/install.sh; `python3 -m http.server 8000 --bind 192.168.122.1 -d /data2/vms/continuum-test/site`), then `VM_DIR=/data2/vms KEEP=1 SITE=http://192.168.122.1:8000 scripts/test-distros.sh`; after release, without SITE (fedora, arch, ubuntu GNOME VMs; reruns skip finished steps; results in /data2/vms/continuum-test/<distro>/result.txt).
 - **Notification test (VMs):** `VM_DIR=… ADB="… -s <serial>" scripts/test-notifications-vm.sh ubuntu|fedora` (VM running, emulator on adb; machine-specific values in CLAUDE.local.md). It pairs the emulator with the VM, replacing its pairing: pair it back with this PC afterwards.
-- **Next task:** owner updates the Redmi (in-app updater) and this PC to 0.5.13, then clears a
-  transfer's notification on both during a big transfer (comes back as one, live speed). Earlier
+- **Next task:** owner updates the Redmi (in-app updater) and this PC to 0.5.14 and checks
+  Messages with the Redmi's own SMS app (delete/archive a chat on the phone, reply, new message).
+  Ideas left out for now (need owner OK): search of all phone contacts in New message (new
+  request), dual-SIM choice when no default SMS SIM is set. From 0.5.13: clear a transfer's
+  notification during a big transfer (comes back as one, live speed). Earlier
   open owner decisions: phone → PC auto-copy on the Android 17 emulator (canRetrieveWindowContent),
   site URL case (`/Continuum` 404s; renaming the repo breaks apt/dnf sources).
 - **Mirroring facts (for debugging):** phone → desktop stream is length-prefixed H.264 on a data
@@ -67,6 +73,7 @@
 | M11 | Hardening and release | ☐ |
 
 ## Log (newest first)
+- 6 December 2026: v0.5.14, Messages. Found on the Android 17 emulator: Google Messages' "Delete" moves a chat to its trash (30 days) and only sets `archived = 1` on the thread; the SMS rows stay, so the computer kept showing deleted chats; restoring changes only the threads table (`content://mms-sms/`, not watched). Phone: `sms.threads` skips archived threads, watcher also on `content://mms-sms/`. Single-message delete already worked (row removed + event). Desktop: small compose icon in a "Conversations" header; reload keeps the open chat by id or number, closes it when gone, never auto-opens another chat except on a fresh load (flag survives a cancelled load); draft cleared when switching chats; New message matches names/numbers of loaded conversations; Messages reloads quietly whenever shown. Verified on the emulator through the real app window (AT-SPI driving): receive (live in the open chat), read, reply from the PC, new number (thread attached after first send), name search, trash on phone → gone live + open chat closes, restore → back. Note: Google Messages on the emulator was frozen (ANR) at first and dropped incoming SMS until restarted.
 - 27 November 2026: v0.5.13 released (APK, bundle, deb/rpm/Arch, apt repo, website). CI first failed on cargo fmt (fixed); the Release job hit Maven Central HTTP 429 once and passed on rerun.
 - 27 November 2026: Transfer notifications for production. Cleared progress (GNOME date menu "Clear", one notification's close, "Clear all"; KDE/any server) comes back within ~1 s as one new notification while the transfer runs (was: hidden for good); ids the server closed are tracked so a gone one is never "replaced". Real speed: the daemon measures each transfer over the last 3 s against the clock (activity.rs `Speed`, `rate` in Transfers JSON), so resumed bytes don't count, stalls show no speed, bursts don't jump; notification and app button use it; "finishing" at 100 %; no time left beyond 99 h. Android: same 3 s SpeedMeter, notification refreshed twice a second by a poster (stalls show, a swiped/cleared one comes back). Found and fixed: a phone the computer still remembers couldn't pair again (paired elsewhere in between: daemon expected hello and dropped the pairing request silently); a replaced computer's "Send to" stayed in the share sheet. Tests: fake GNOME notification server on a private D-Bus (tests/notifications.rs, fails on the old code), session test for re-pairing, Speed/SpeedMeter unit tests; scripts/test-notifications-vm.sh on Ubuntu 26.04 and Fedora 45 GNOME VMs with the emulator (real Clear button via a test-only unsafe-mode extension, 32 Mbit/s tc both ways, shares through Files → Share): 29/29 each; daemon speed vs bytes moved over the same 3 s: mean ratio 1.000-1.003, every sample within 25 %. Android 17 emulator: shade "Clear all" during a transfer, progress back at once, 3.8 MB/s on a 4 MB/s link.
 - 15 November 2026: Mirroring typing (owner's Bug.webm from 4 November, WhatsApp "MessageI also…"): an empty field reports its hint as text with cursor -1 and no ACTION_SET_SELECTION, so reallyHolds() kept it. Now a field without cursor movement whose text is its own hint, or a short single line with cursor -1..1, counts as empty (TextEdit.emptyBehindText). Also node.refresh() before every edit: a held Backspace read stale text and deleted one character. Verified with a test app that mimics WhatsApp's field (hint reported as text, flag off, with/without hintText) through the real mirror.input path on the emulator: empty fields, drafts kept, held Backspace x13, fast one-key typing, Backspace past empty. KDE Plasma 6.8.2 VM (continuum-kde, /data2/vms/continuum-test/kde): Dolphin + desktop Send to menus (top level, spaces, zip, folder, multi) and inline reply (popup and history) pass unchanged; capabilities now asked per notification.

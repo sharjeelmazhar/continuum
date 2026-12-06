@@ -83,6 +83,8 @@ pub struct Messages {
     entry: gtk::Entry,
     send: gtk::Button,
     generation: Cell<u64>,
+    /// The next list to arrive is the first since a fresh start (it opens the newest thread).
+    first_load: Cell<bool>,
     /// Ignore row selection while the list is being rebuilt.
     rebuilding: Cell<bool>,
 }
@@ -95,16 +97,34 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Messages> {
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar", "threads"])
         .build();
+    // A small compose button in the list's header, like a mail or chat app.
     let new_button = gtk::Button::builder()
-        .label("New Message")
-        .css_classes(["pill", "suggested-action"])
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(12)
-        .margin_end(12)
+        .icon_name(ctx::icon(&[
+            "chat-message-new-symbolic",
+            "document-edit-symbolic",
+        ]))
+        .tooltip_text("New message")
+        .css_classes(["flat", "circular"])
+        .valign(gtk::Align::Center)
         .build();
+    let header = gtk::Box::builder()
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(2)
+        .margin_start(14)
+        .margin_end(8)
+        .build();
+    header.append(
+        &gtk::Label::builder()
+            .label("Conversations")
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["heading", "dim-label"])
+            .build(),
+    );
+    header.append(&new_button);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    left.append(&new_button);
+    left.append(&header);
     left.append(
         &gtk::ScrolledWindow::builder()
             .child(&list)
@@ -213,6 +233,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Messages> {
         entry: entry.clone(),
         send: send.clone(),
         generation: Cell::new(0),
+        first_load: Cell::new(false),
         rebuilding: Cell::new(false),
     });
 
@@ -273,6 +294,7 @@ pub fn reload(page: &Rc<Messages>, from_scratch: bool) {
         page.open.replace(None);
         page.chat_stack.set_visible_child_name("none");
         page.widget.set_visible_child_name("loading");
+        page.first_load.set(true);
     }
     page.generation.set(page.generation.get() + 1);
     let generation = page.generation.get();
@@ -291,7 +313,8 @@ pub fn reload(page: &Rc<Messages>, from_scratch: bool) {
         }
         match result {
             Ok(r) => {
-                fill_threads(&page, r.threads);
+                let first_load = page.first_load.replace(false);
+                fill_threads(&page, r.threads, first_load);
                 page.widget.set_visible_child_name("main");
                 let open = page.open.borrow().clone();
                 if let Some(open) = open {
@@ -310,35 +333,75 @@ pub fn reload(page: &Rc<Messages>, from_scratch: bool) {
     });
 }
 
-fn fill_threads(page: &Rc<Messages>, threads: Vec<Thread>) {
+/// Where the open conversation is in a fresh list: by thread id, else by number (a new
+/// conversation gets its thread id once its first message is saved; one deleted and started
+/// again gets a new id).
+fn find_open(open: &Open, threads: &[Thread]) -> Option<usize> {
+    threads
+        .iter()
+        .position(|t| open.thread == Some(t.thread))
+        .or_else(|| {
+            threads
+                .iter()
+                .position(|t| same_number(&open.address, &t.address))
+        })
+}
+
+/// What happens to the open conversation when the list reloads.
+#[derive(Debug, PartialEq)]
+enum AfterReload {
+    /// Still there (at this row).
+    Keep(usize),
+    /// Deleted, archived or trashed on the phone: close it.
+    Gone,
+    /// Nothing to change (nothing open, or a new conversation not sent yet).
+    Same,
+}
+
+fn after_reload(open: Option<&Open>, threads: &[Thread]) -> AfterReload {
+    let Some(open) = open else {
+        return AfterReload::Same;
+    };
+    match find_open(open, threads) {
+        Some(i) => AfterReload::Keep(i),
+        None if open.thread.is_some() => AfterReload::Gone,
+        None => AfterReload::Same,
+    }
+}
+
+fn fill_threads(page: &Rc<Messages>, threads: Vec<Thread>, first_load: bool) {
     page.rebuilding.set(true);
     page.list.remove_all();
-    let open = page.open.borrow().clone();
-    // A new conversation gets its thread id once the first message is in the phone's database.
-    let mut selected = None;
-    for (i, t) in threads.iter().enumerate() {
+    for t in &threads {
         page.list.append(&thread_row(t));
-        if let Some(o) = &open
-            && (o.thread == Some(t.thread)
-                || (o.thread.is_none() && same_number(&o.address, &t.address)))
-        {
-            selected = Some(i);
-        }
     }
-    if let (Some(i), Some(o)) = (selected, open) {
-        if let Some(row) = page.list.row_at_index(i as i32) {
-            page.list.select_row(Some(&row));
+    let open = page.open.borrow().clone();
+    match after_reload(open.as_ref(), &threads) {
+        AfterReload::Keep(i) => {
+            if let Some(row) = page.list.row_at_index(i as i32) {
+                page.list.select_row(Some(&row));
+            }
+            if let Some(o) = open {
+                page.open.replace(Some(Open {
+                    thread: Some(threads[i].thread),
+                    ..o
+                }));
+            }
         }
-        page.open.replace(Some(Open {
-            thread: Some(threads[i].thread),
-            ..o
-        }));
+        AfterReload::Gone => {
+            page.open.replace(None);
+            ctx::clear_box(&page.bubbles);
+            page.entry.set_text("");
+            page.chat_stack.set_visible_child_name("none");
+        }
+        AfterReload::Same => {}
     }
-    let first = page.open.borrow().is_none() && !threads.is_empty();
+    // Like a chat app: open the newest conversation right away, but only on the first load,
+    // never later (a half-typed text must not end up in another conversation).
+    let auto_open = first_load && page.open.borrow().is_none() && !threads.is_empty();
     *page.threads.borrow_mut() = threads;
     page.rebuilding.set(false);
-    // Like a chat app: open the newest conversation right away.
-    if first && let Some(row) = page.list.row_at_index(0) {
+    if auto_open && let Some(row) = page.list.row_at_index(0) {
         page.list.select_row(Some(&row));
     }
 }
@@ -447,6 +510,15 @@ fn thread_row(t: &Thread) -> gtk::ListBoxRow {
 }
 
 fn show_conversation(page: &Rc<Messages>, open: Open) {
+    // A draft belongs to its conversation: don't carry it over to another one.
+    let same = page
+        .open
+        .borrow()
+        .as_ref()
+        .is_some_and(|o| o.thread == open.thread && o.address == open.address);
+    if !same {
+        page.entry.set_text("");
+    }
     page.chat_title.set_title(&open.title);
     page.chat_title.set_subtitle(if open.title == open.address {
         ""
@@ -589,43 +661,138 @@ fn send_message(page: &Rc<Messages>) {
             Err(e) => {
                 page.send.set_sensitive(true);
                 page.ctx.toast(&format!("Couldn't send: {}", e.text()));
+                if open.thread.is_none() {
+                    ctx::clear_box(&page.bubbles);
+                }
                 load_conversation(&page, open, true);
             }
         }
     });
 }
 
+/// A typed phone number (digits, an optional leading +), if the text is one.
+fn as_number(text: &str) -> Option<String> {
+    let text = text.trim();
+    let ok = text
+        .chars()
+        .all(|c| c.is_ascii_digit() || " +-().".contains(c));
+    let number: String = text
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    let digits = number.chars().filter(char::is_ascii_digit).count();
+    (ok && digits >= 3 && !number[1..].contains('+')).then_some(number)
+}
+
+/// Conversations whose name or number matches what was typed (at most `max`).
+fn matching(threads: &[Thread], query: &str, max: usize) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+    threads
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.name.to_lowercase().contains(&q)
+                || (digits.len() >= 3
+                    && t.address
+                        .chars()
+                        .filter(char::is_ascii_digit)
+                        .collect::<String>()
+                        .contains(&digits))
+                || (as_number(&q).is_some() && same_number(&t.address, &q))
+        })
+        .map(|(i, _)| i)
+        .take(max)
+        .collect()
+}
+
+fn select_thread(page: &Rc<Messages>, i: usize) {
+    if let Some(row) = page.list.row_at_index(i as i32) {
+        page.list.select_row(Some(&row));
+    }
+}
+
 fn new_conversation(page: &Rc<Messages>) {
-    let dialog = adw::AlertDialog::new(Some("New Message"), Some("Enter a phone number."));
+    let dialog = adw::AlertDialog::new(
+        Some("New Message"),
+        Some("Type a name from your conversations, or a phone number."),
+    );
     let entry = gtk::Entry::builder()
-        .placeholder_text("Phone number")
-        .input_purpose(gtk::InputPurpose::Phone)
+        .placeholder_text("Name or phone number")
         .activates_default(true)
         .build();
     crate::autotext::attach(&entry);
-    dialog.set_extra_child(Some(&entry));
+    let results = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .visible(false)
+        .build();
+    let extra = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    extra.append(&entry);
+    extra.append(&results);
+    dialog.set_extra_child(Some(&extra));
     dialog.add_responses(&[("cancel", "Cancel"), ("start", "Start")]);
     dialog.set_response_appearance("start", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("start", false);
     dialog.set_default_response(Some("start"));
     dialog.set_close_response("cancel");
+    let found: Rc<RefCell<Vec<usize>>> = Rc::default();
+    {
+        let (page, dialog, results, found) =
+            (page.clone(), dialog.clone(), results.clone(), found.clone());
+        entry.connect_changed(move |e| {
+            let text = e.text();
+            let threads = page.threads.borrow();
+            let hits = matching(&threads, &text, 5);
+            results.remove_all();
+            for &i in &hits {
+                let t = &threads[i];
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(t.title()))
+                    .subtitle(if t.name.is_empty() { "" } else { &t.address })
+                    .activatable(true)
+                    .build();
+                let avatar = adw::Avatar::new(32, Some(t.title()), !t.name.is_empty());
+                if let Some(photo) = contact_photo(t) {
+                    avatar.set_custom_image(Some(&photo));
+                }
+                row.add_prefix(&avatar);
+                let (page, dialog) = (page.clone(), dialog.clone());
+                row.connect_activated(move |_| {
+                    dialog.close();
+                    select_thread(&page, i);
+                });
+                results.append(&row);
+            }
+            results.set_visible(!hits.is_empty());
+            dialog.set_response_enabled("start", as_number(&text).is_some() || !hits.is_empty());
+            *found.borrow_mut() = hits;
+        });
+    }
     let window = page.ctx.window.clone();
     let page = page.clone();
     dialog.connect_response(None, move |_, r| {
-        let number: String = entry
-            .text()
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '+')
-            .collect();
-        if r != "start" || number.len() < 3 {
+        if r != "start" {
             return;
         }
+        let text = entry.text();
+        let Some(number) = as_number(&text) else {
+            // A name: the best match.
+            if let Some(&i) = found.borrow().first() {
+                select_thread(&page, i);
+            }
+            return;
+        };
         let existing = page
             .threads
             .borrow()
             .iter()
             .position(|t| same_number(&t.address, &number));
-        match existing.and_then(|i| page.list.row_at_index(i as i32)) {
-            Some(row) => page.list.select_row(Some(&row)),
+        match existing {
+            Some(i) => select_thread(&page, i),
             None => {
                 page.list.unselect_all();
                 show_conversation(
@@ -653,5 +820,78 @@ mod tests {
         assert!(!same_number("5551234", "5551235"));
         assert!(!same_number("", ""));
         assert!(!same_number("123", "123"));
+    }
+
+    fn thread(id: i64, name: &str, address: &str) -> Thread {
+        Thread {
+            thread: id,
+            address: address.into(),
+            name: name.into(),
+            snippet: String::new(),
+            date: 0,
+            unread: 0,
+            out: false,
+            photo: String::new(),
+        }
+    }
+
+    fn open(thread: Option<i64>, address: &str) -> Open {
+        Open {
+            thread,
+            address: address.into(),
+            title: address.into(),
+        }
+    }
+
+    #[test]
+    fn reload_keeps_moves_or_closes_the_open_conversation() {
+        let list = [thread(1, "Alex", "5551234"), thread(2, "", "5550100")];
+        assert_eq!(after_reload(None, &list), AfterReload::Same);
+        assert_eq!(
+            after_reload(Some(&open(Some(2), "5550100")), &list),
+            AfterReload::Keep(1)
+        );
+        // Deleted on the phone and started again: a new thread id, same number.
+        assert_eq!(
+            after_reload(Some(&open(Some(9), "+1 555 1234")), &list),
+            AfterReload::Keep(0)
+        );
+        // Deleted (or trashed) on the phone.
+        assert_eq!(
+            after_reload(Some(&open(Some(7), "5557777")), &list),
+            AfterReload::Gone
+        );
+        // A new conversation whose first text isn't saved yet stays open.
+        assert_eq!(
+            after_reload(Some(&open(None, "5557777")), &list),
+            AfterReload::Same
+        );
+        assert_eq!(
+            after_reload(Some(&open(None, "555-0100")), &list),
+            AfterReload::Keep(1)
+        );
+    }
+
+    #[test]
+    fn new_message_finds_names_and_numbers() {
+        assert_eq!(
+            as_number(" +92 (300) 123-4567 "),
+            Some("+923001234567".into())
+        );
+        assert_eq!(as_number("Alex"), None);
+        assert_eq!(as_number("12"), None);
+        assert_eq!(as_number("555+1234"), None);
+        let list = [
+            thread(1, "Alex Kim", "5551234"),
+            thread(2, "", "5550100"),
+            thread(3, "Sara Lee", "5554321"),
+        ];
+        assert_eq!(matching(&list, "alex", 5), vec![0]);
+        assert_eq!(matching(&list, "LEE", 5), vec![2]);
+        assert_eq!(matching(&list, "555", 5), vec![0, 1, 2]);
+        assert_eq!(matching(&list, "555", 2), vec![0, 1]);
+        assert_eq!(matching(&list, "0100", 5), vec![1]);
+        assert!(matching(&list, "  ", 5).is_empty());
+        assert!(matching(&list, "zed", 5).is_empty());
     }
 }

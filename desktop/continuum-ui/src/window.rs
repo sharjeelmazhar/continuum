@@ -664,9 +664,8 @@ fn show_page(ui: &Rc<Ui>, name: &str, force: bool) {
         }
         "messages" => {
             ui.page_title.set_subtitle("");
-            if fresh || force {
-                messages::reload(&ui.messages, true);
-            }
+            // Shown again: refresh quietly, in case a change on the phone was missed.
+            messages::reload(&ui.messages, fresh || force);
         }
         "notifications" => {
             ui.page_title.set_subtitle("");

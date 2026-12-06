@@ -36,6 +36,13 @@ class SmsDataTest {
     }
 
     @Test
+    fun archivedOrTrashedThreadsAreHidden() {
+        val rows = listOf(row(1, 1, 100), row(2, 2, 300), row(3, 2, 200, read = false))
+        val threads = SmsData.threads(rows, 50, hidden = setOf(2L)) { "" }
+        assertEquals(listOf(1L), threads.map { it.thread })
+    }
+
+    @Test
     fun mmsOnlyThreadHasEmptyAddressAndName() {
         val t = SmsData.threads(listOf(row(-9, 4, 10, address = "", body = SmsData.MMS_TEXT)), 10) { "never" }.single()
         assertEquals("", t.address)

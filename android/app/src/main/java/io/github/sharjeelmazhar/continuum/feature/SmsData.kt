@@ -28,6 +28,9 @@ object SmsData {
     const val STATUS_FAILED = 64
     const val MMS_TEXT = "[MMS]"
 
+    /** The threads table, with its `archived` column. */
+    const val THREADS_URI = "content://mms-sms/conversations?simple=true"
+
     /** Rows scanned at most when building the thread list. */
     const val SCAN_MAX = 3000
 
@@ -42,13 +45,14 @@ object SmsData {
 
     /**
      * Groups rows (newest first) into threads, newest first: the first row of a thread is its
-     * latest message; unread counts received messages not read yet. Drafts are skipped.
+     * latest message; unread counts received messages not read yet. Drafts and [hidden] threads
+     * (archived or in the SMS app's trash) are skipped.
      */
-    fun threads(rows: List<SmsRow>, limit: Int, name: (String) -> String): List<SmsThread> {
+    fun threads(rows: List<SmsRow>, limit: Int, hidden: Set<Long> = emptySet(), name: (String) -> String): List<SmsThread> {
         val latest = LinkedHashMap<Long, SmsRow>()
         val unread = HashMap<Long, Int>()
         val address = HashMap<Long, String>()
-        for (r in rows.asSequence().filter { it.type != TYPE_DRAFT }.sortedByDescending { it.date }) {
+        for (r in rows.asSequence().filter { it.type != TYPE_DRAFT && it.thread !in hidden }.sortedByDescending { it.date }) {
             latest.putIfAbsent(r.thread, r)
             if (r.address.isNotEmpty()) address.putIfAbsent(r.thread, r.address)
             if (!r.read && r.type == TYPE_INBOX) unread[r.thread] = (unread[r.thread] ?: 0) + 1

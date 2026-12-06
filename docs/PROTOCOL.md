@@ -159,7 +159,11 @@ about 800 KB (each body at most 20,000 bytes) by leaving out the oldest, so pagi
 still works. MMS appear as `[MMS]` messages with negative ids.
 
 Phone → desktop: `sms.changed {}` whenever the phone's SMS database changes (a message
-arrived, was sent or read). The desktop reloads what it shows. Text SMS only for now (MMS show
+arrived, was sent, read or deleted, or a whole conversation was deleted, archived, trashed or
+restored; the phone watches `content://sms`, `content://mms` and `content://mms-sms/`). The
+desktop reloads what it shows. 0.5.14+: `sms.threads` leaves out conversations the SMS app hides
+from its inbox (threads table `archived = 1`: archived chats, and Google Messages' trash, which
+keeps the messages for 30 days). Text SMS only for now (MMS show
 as `[MMS]` snippets).
 
 ### Notifications (cap `notif`)

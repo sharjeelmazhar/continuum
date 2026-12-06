@@ -48,7 +48,7 @@ class Sms(private val context: Context) {
         rows += mms
         val contacts = HashMap<String, Contact>()
         val contact = { addr: String -> contacts.getOrPut(addr) { contact(addr) } }
-        val threads = SmsData.threads(rows, limit) { addr -> contact(addr).name }
+        val threads = SmsData.threads(rows, limit, hiddenThreads()) { addr -> contact(addr).name }
         // Threads with only MMS have no address yet: read it from the latest MMS.
         val named = threads.map { t ->
             if (t.address.isNotEmpty()) return@map t
@@ -65,6 +65,18 @@ class Sms(private val context: Context) {
             t.copy(photo = data)
         }
     }
+
+    /**
+     * Conversations the SMS app hides from its inbox: archived, or moved to the trash (Google
+     * Messages keeps trashed chats for 30 days and only marks the thread archived).
+     */
+    private fun hiddenThreads(): Set<Long> = runCatching {
+        val out = HashSet<Long>()
+        cr.query(SmsData.THREADS_URI.toUri(), arrayOf("_id"), "archived = 1", null, null)?.use { c ->
+            while (c.moveToNext()) out += c.getLong(0)
+        }
+        out
+    }.getOrDefault(emptySet())
 
     private data class Contact(val name: String, val photo: Uri?)
 
@@ -191,7 +203,11 @@ class Sms(private val context: Context) {
         fun start() {
             if (registered || !Sms(context).canRead()) return
             registered = runCatching { context.contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer) }.isSuccess
-            if (registered) runCatching { context.contentResolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, observer) }
+            if (registered) {
+                runCatching { context.contentResolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, observer) }
+                // Whole conversations: deleted, archived, trashed or restored (content://mms-sms/).
+                runCatching { context.contentResolver.registerContentObserver(Telephony.MmsSms.CONTENT_URI, true, observer) }
+            }
         }
 
         @Synchronized
