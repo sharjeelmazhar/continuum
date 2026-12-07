@@ -98,8 +98,15 @@
     <string name="copy_watcher_summary">Whatever you copy on this phone appears on your computer\'s clipboard.</string>
     <string name="copy_watcher_description">Android lets only the app on screen read the clipboard. With this on, Continuum notices when you copy (a tap on “Copy” or the “Copied” message), reads the clipboard for a split second, and sends it to your paired computer over your Wi-Fi. It doesn\'t read or store anything on your screen, and nothing leaves your home network.</string>
     <string name="auto_clip_title">Copy on phone, paste on computer</string>
-    <string name="auto_clip_body">Everything you copy on this phone appears on your computer, no buttons. Set it up once:\n1. Tap Turn on.\n2. Open “Downloaded apps” (or “Installed apps”), tap “Continuum: send copies to your computer” and switch it on.</string>
-    <string name="auto_clip_restricted">3. Switch greyed out? Android does this for apps not from the Play Store. Tap App info below › ⋮ (top right) › “Allow restricted settings”, then repeat step 2.\nTip: Android then says “Continuum pasted from your clipboard” after each copy. To hide that, search Settings for “clipboard” and turn off “Show clipboard access”.</string>
+    <string name="auto_clip_intro">Everything you copy on this phone shows up on your computer. No buttons to press. You only set this up once.</string>
+    <string name="auto_clip_step1">Tap &lt;b&gt;Turn on&lt;/b&gt; below.</string>
+    <string name="auto_clip_step2">Open &lt;b&gt;Downloaded apps&lt;/b&gt; (on some phones &lt;b&gt;Installed apps&lt;/b&gt;).</string>
+    <string name="auto_clip_step3">Tap &lt;b&gt;Continuum: send copies to your computer&lt;/b&gt; and switch it &lt;b&gt;on&lt;/b&gt;.</string>
+    <string name="setup_step_xiaomi_danger">A red &lt;b&gt;Danger&lt;/b&gt; warning appears. Tick &lt;b&gt;I’m aware of the possible risks&lt;/b&gt;, wait for the countdown to end, then tap &lt;b&gt;OK&lt;/b&gt;. It’s Xiaomi’s standard warning for this kind of setting.</string>
+    <string name="setup_greyed_title">Switch greyed out?</string>
+    <string name="setup_greyed_body">Android does this for apps not from the Play Store. Tap &lt;b&gt;App info&lt;/b&gt; below › &lt;b&gt;⋮&lt;/b&gt; (top right) › &lt;b&gt;Allow restricted settings&lt;/b&gt;, then start again from step 2.</string>
+    <string name="auto_clip_toast_title">Hide the “pasted from your clipboard” message</string>
+    <string name="auto_clip_toast_body">Android shows it after every copy. To turn it off, search Settings for &lt;b&gt;clipboard&lt;/b&gt; and switch off &lt;b&gt;Show clipboard access&lt;/b&gt;.</string>
     <string name="turn_on">Turn on</string>
     <string name="open_app_info">App info</string>
     <string name="channel_updates">App updates</string>
@@ -241,9 +248,9 @@
     <string name="settings_remote_control_on">On: the computer’s mouse and keyboard work while mirroring. Tap to turn it off.</string>
     <string name="settings_remote_control_off">Off: the computer only shows your screen</string>
     <string name="settings_mirroring_hint">Click Mirror in Continuum on the computer. The first time, the phone asks you to allow screen sharing. No developer options or USB debugging needed.</string>
-    <string name="remote_control_steps">1. Tap Turn on, find “Continuum remote control” (on some phones under Downloaded apps or Installed services) and switch it on.
-2. The computer can then use the phone only while its screen is mirrored.</string>
-    <string name="remote_control_restricted">Switch greyed out? Android does this for apps not from the Play Store. Tap App info › ⋮ (top right) › “Allow restricted settings”, then try again.</string>
+    <string name="remote_control_step1">Tap &lt;b&gt;Turn on&lt;/b&gt; below.</string>
+    <string name="remote_control_step2">Tap &lt;b&gt;Continuum remote control&lt;/b&gt; (on some phones it’s under &lt;b&gt;Downloaded apps&lt;/b&gt; or &lt;b&gt;Installed services&lt;/b&gt;) and switch it &lt;b&gt;on&lt;/b&gt;.</string>
+    <string name="remote_control_after">The computer can use the phone only while its screen is mirrored.</string>
     <!-- Banking mode (dev/) -->
     <string name="banking_title">Banking mode</string>
     <string name="banking_on">On: developer options, USB debugging and Continuum’s helpers are off, so banking apps open</string>

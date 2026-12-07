@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -45,7 +46,7 @@ fun MirroringGroup(resumeTick: Int) {
     val control = remember(resumeTick) { RemoteControl.isEnabled(context) }
     var steps by rememberSaveable { mutableStateOf(false) }
     // Xiaomi blocks the "Start now" prompt from opening by itself until this is allowed.
-    val popups = remember(resumeTick) { !isXiaomi() || xiaomiPopupsAllowed(context) == true }
+    val popups = remember(resumeTick) { !isXiaomi || xiaomiPopupsAllowed(context) == true }
     SectionHeader(stringResource(R.string.settings_mirroring))
     // Only what still needs doing, except remote control: it lets the computer operate the
     // phone, so whether it's on is always visible (and one tap away from turning off).
@@ -72,13 +73,18 @@ fun MirroringGroup(resumeTick: Int) {
             icon = { Icon(Icons.Outlined.Mouse, contentDescription = null) },
             title = { Text(stringResource(R.string.remote_control_label)) },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(stringResource(R.string.remote_control_description))
-                    Spacer(Modifier.height(12.dp))
-                    Text(stringResource(R.string.remote_control_steps))
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(stringResource(R.string.remote_control_description), style = MaterialTheme.typography.bodySmall)
+                    SetupStepList(
+                        listOfNotNull(
+                            stringResource(R.string.remote_control_step1),
+                            stringResource(R.string.remote_control_step2),
+                            if (isXiaomi) stringResource(R.string.setup_step_xiaomi_danger) else null,
+                        ),
+                    )
+                    Text(stringResource(R.string.remote_control_after), style = MaterialTheme.typography.bodySmall)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Spacer(Modifier.height(12.dp))
-                        Text(stringResource(R.string.remote_control_restricted), style = MaterialTheme.typography.bodySmall)
+                        SetupNote(stringResource(R.string.setup_greyed_title), stringResource(R.string.setup_greyed_body))
                     }
                 }
             },
@@ -177,7 +183,6 @@ private fun xiaomiPopupsAllowed(context: android.content.Context): Boolean? = ru
     check.invoke(ops, 10021, android.os.Process.myUid(), context.packageName) as Int == android.app.AppOpsManager.MODE_ALLOWED
 }.getOrNull()
 
-private fun isXiaomi() = Build.MANUFACTURER.lowercase() in setOf("xiaomi", "redmi", "poco")
 
 /** MIUI/HyperOS "Other permissions" page for this app, or App info if it isn't there. */
 private fun openXiaomiPermissions(context: android.content.Context) {

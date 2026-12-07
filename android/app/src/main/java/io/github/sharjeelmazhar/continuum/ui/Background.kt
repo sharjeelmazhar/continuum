@@ -218,11 +218,21 @@ fun AutoClipboardSteps(onClose: () -> Unit) {
         icon = { androidx.compose.material3.Icon(Icons.Outlined.ContentPaste, contentDescription = null) },
         title = { Text(stringResource(R.string.auto_clip_title)) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text(stringResource(R.string.auto_clip_body))
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(stringResource(R.string.auto_clip_intro))
+                SetupStepList(
+                    listOfNotNull(
+                        stringResource(R.string.auto_clip_step1),
+                        stringResource(R.string.auto_clip_step2),
+                        stringResource(R.string.auto_clip_step3),
+                        if (isXiaomi) stringResource(R.string.setup_step_xiaomi_danger) else null,
+                    ),
+                )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(stringResource(R.string.auto_clip_restricted), style = MaterialTheme.typography.bodySmall)
+                    SetupNote(stringResource(R.string.setup_greyed_title), stringResource(R.string.setup_greyed_body))
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SetupNote(stringResource(R.string.auto_clip_toast_title), stringResource(R.string.auto_clip_toast_body))
                 }
             }
         },
