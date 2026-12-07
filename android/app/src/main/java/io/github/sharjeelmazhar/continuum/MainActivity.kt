@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.heal(this)
         resumeTick.intValue++
         // Also covers phones that aren't paired yet (the background service only runs when paired).
         Thread { Updater.check(applicationContext) }.start()

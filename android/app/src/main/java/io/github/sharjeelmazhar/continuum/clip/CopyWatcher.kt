@@ -137,6 +137,16 @@ class CopyWatcher : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    override fun onServiceConnected() {
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.markWanted(this, CopyWatcher::class.java, true)
+    }
+
+    /** Called when the user switches it off (not when the app is killed). */
+    override fun onUnbind(intent: Intent?): Boolean {
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.markWanted(this, CopyWatcher::class.java, false)
+        return super.onUnbind(intent)
+    }
+
     companion object {
         private const val TAG = "Continuum"
         private const val SYSTEM_UI = "com.android.systemui"

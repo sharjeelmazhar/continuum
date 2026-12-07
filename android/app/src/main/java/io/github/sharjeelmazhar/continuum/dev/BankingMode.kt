@@ -78,6 +78,63 @@ object BankingMode {
         }
     }
 
+    /**
+     * The user switched one of our helpers on ([on]) or off. Remembered so [heal] can bring back
+     * helpers that something else turned off: MIUI killing the app (a force-stop makes Android
+     * drop the app's accessibility services) or debugging switched back on by hand while banking
+     * mode had them paused. Switch-offs by banking mode itself don't count.
+     */
+    fun markWanted(context: Context, cls: Class<*>, on: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!on && prefs.getBoolean("on", false)) return
+        val want = prefs.getStringSet("want", emptySet()).orEmpty()
+        val next = if (on) want + cls.name else want - cls.name
+        if (next != want) prefs.edit().putStringSet("want", next).apply()
+    }
+
+    /**
+     * Puts the helpers back the way the user left them (needs WRITE_SECURE_SETTINGS, else does
+     * nothing). Banking mode ended without the switch (debugging turned on by hand): restore what
+     * it paused. Banking mode off: turn on any wanted helper that is missing.
+     */
+    fun heal(context: Context) {
+        if (!canSwitch(context)) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        runCatching {
+            val paused = prefs.getBoolean("on", false)
+            if (paused && !developerOptionsOn(context)) return
+            val enabled = enabledServices(context)
+            val add = if (paused) {
+                prefs.getStringSet("helpers", emptySet()).orEmpty()
+            } else {
+                // Helpers on right now are wanted too (covers updates from versions that didn't record it).
+                val saved = prefs.getStringSet("want", emptySet()).orEmpty()
+                val want = saved + ours(context.packageName, enabled)
+                if (want != saved) prefs.edit().putStringSet("want", want).apply()
+                missing(context.packageName, want, enabled)
+            }
+            if (add.isNotEmpty() && !enabled.containsAll(add)) {
+                Log.i(TAG, "turning accessibility helpers back on: $add")
+                setServices(context, enabled + add)
+            }
+            if (paused) prefs.edit().putBoolean("on", false).putStringSet("helpers", emptySet()).apply()
+        }.onFailure { Log.i(TAG, "helpers not restored: $it") }
+    }
+
+    /** Wanted helper classes with no entry (long or short form) in [enabled], as entries to add. */
+    internal fun missing(pkg: String, want: Set<String>, enabled: Set<String>): Set<String> {
+        val on = ours(pkg, enabled)
+        return want.filterNot { it in on }.map { "$pkg/$it" }.toSet()
+    }
+
+    /** Class names of [pkg]'s entries in [enabled]. Same rules as ComponentName.unflattenFromString, kept plain for unit tests. */
+    internal fun ours(pkg: String, enabled: Set<String>): Set<String> = enabled.mapNotNull { entry ->
+        val slash = entry.indexOf('/')
+        if (slash <= 0 || entry.substring(0, slash) != pkg) return@mapNotNull null
+        val cls = entry.substring(slash + 1)
+        if (cls.startsWith(".")) pkg + cls else cls
+    }.toSet()
+
     /** Whether the Banking mode tile is in Quick Settings (Android tells the tile). */
     fun tileAdded(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("tile", false)
 

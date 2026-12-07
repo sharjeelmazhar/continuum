@@ -125,9 +125,18 @@ class ContinuumService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** Debugging switched back on by hand ends banking mode: bring the paused helpers back. */
+    private val debugObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = io.github.sharjeelmazhar.continuum.dev.BankingMode.heal(this@ContinuumService)
+    }
+
     override fun onCreate() {
         super.onCreate()
         store = PairedStore(this)
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.heal(this)
+        for (key in listOf(Settings.Global.ADB_ENABLED, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED)) {
+            contentResolver.registerContentObserver(Settings.Global.getUriFor(key), false, debugObserver)
+        }
         NotifBridge.rebindIfNeeded(this)
         val nm = getSystemService(NotificationManager::class.java)
         Channels.ensure(this)
@@ -207,6 +216,7 @@ class ContinuumService : Service() {
     }
 
     override fun onDestroy() {
+        contentResolver.unregisterContentObserver(debugObserver)
         unregisterReceiver(batteryReceiver)
         unregisterReceiver(screenReceiver)
         getSharedPreferences(StatusPrefs.FILE, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(prefsListener)

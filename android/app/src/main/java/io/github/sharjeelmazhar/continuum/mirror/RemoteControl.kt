@@ -32,8 +32,15 @@ class RemoteControl : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.markWanted(this, RemoteControl::class.java, true)
         Mirror.controlChanged()
         io.github.sharjeelmazhar.continuum.service.ContinuumService.ensure(this)
+    }
+
+    /** Called when the user switches it off (not when the app is killed). */
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        io.github.sharjeelmazhar.continuum.dev.BankingMode.markWanted(this, RemoteControl::class.java, false)
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
