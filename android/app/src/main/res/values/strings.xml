@@ -216,6 +216,8 @@
     <string name="opens_in_android_settings">Opens Android settings</string>
     <string name="update_ready_body">Downloaded and checked. Tap Install, then confirm on the next screen.</string>
     <string name="update_install">Install</string>
+    <string name="update_hide">Hide</string>
+    <string name="update_dialog_body">A newer version is ready to download. Your pairing and settings stay as they are.</string>
     <!-- Screen mirroring (mirror/) -->
     <string name="channel_mirror">Screen mirroring</string>
     <string name="channel_mirror_desc">Asks before your screen is shown on the computer, and shows while it is</string>

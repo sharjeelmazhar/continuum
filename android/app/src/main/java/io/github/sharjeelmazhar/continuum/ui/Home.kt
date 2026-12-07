@@ -104,6 +104,7 @@ fun HomeScreen(state: LinkState, resumeTick: Int, onScan: () -> Unit, onSettings
             TopAppBar(
                 title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.SemiBold) },
                 actions = {
+                    UpdateAction(resumeTick)
                     IconButton(onClick = onSettings) {
                         Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.settings))
                     }

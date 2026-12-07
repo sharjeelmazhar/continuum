@@ -44,18 +44,21 @@ object Updater {
     // The list, not /releases/latest: 0.x versions are published as pre-releases, which /latest skips.
     private const val API = "https://api.github.com/repos/${BuildConfig.REPO}/releases?per_page=10"
     private const val CHECK_EVERY_MS = 12L * 3600 * 1000
+
+    /** Opening the app looks again if the last check is older than this, so new releases show up soon. */
+    const val ON_OPEN_MS = 3600L * 1000
     private const val TAG = "Continuum"
 
     private val mutableState = MutableStateFlow<UpdateState>(UpdateState.None)
     val state: StateFlow<UpdateState> = mutableState
 
-    /** Checks at most every 12 hours unless [force]. Returns a newer release, if any. */
-    fun check(context: Context, force: Boolean = false): Release? {
+    /** Asks GitHub if the last check is older than [maxAgeMs] (12 hours by default) or [force]. Returns a newer release, if any. */
+    fun check(context: Context, force: Boolean = false, maxAgeMs: Long = CHECK_EVERY_MS): Release? {
         // Development builds aren't signed with the release key, so they can't be updated this way.
         if (BuildConfig.DEBUG) return null
         val prefs = context.getSharedPreferences("update", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        val release = if (!force && now - prefs.getLong("checked", 0) < CHECK_EVERY_MS) {
+        val release = if (!force && now - prefs.getLong("checked", 0) < maxAgeMs) {
             // Checked recently: reuse what we found then (it survives the app being closed).
             prefs.getString("found", null)?.let { runCatching { parse(Json.parseToJsonElement(it).jsonObject) }.getOrNull() }
         } else {

@@ -26,6 +26,12 @@ import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
+import io.github.sharjeelmazhar.continuum.update.Release
+import kotlinx.coroutines.CoroutineScope
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -233,38 +239,54 @@ fun AutoClipboardSteps(onClose: () -> Unit) {
     )
 }
 
+/** The release an update is under way for, or null when there's none. */
+private fun UpdateState.release(): Release? = when (this) {
+    is UpdateState.Available -> release
+    is UpdateState.Downloading -> release
+    is UpdateState.Failed -> release
+    is UpdateState.Ready -> release
+    else -> null
+}
+
+/** What the update card and pop-up say for [state]. */
+@Composable
+private fun updateBody(state: UpdateState, canInstall: Boolean): String = when (state) {
+    is UpdateState.Downloading -> stringResource(R.string.update_downloading)
+    is UpdateState.Failed -> stringResource(R.string.update_failed, state.reason)
+    is UpdateState.Ready -> stringResource(R.string.update_ready_body)
+    else -> if (canInstall) stringResource(R.string.update_tap) else stringResource(R.string.update_allow_body)
+}
+
+/** Update (or first "Allow updates", which opens Android's switch for it). */
+private fun startUpdate(context: Context, scope: CoroutineScope, release: Release) {
+    if (!context.packageManager.canRequestPackageInstalls()) {
+        context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
+    } else {
+        scope.launch(Dispatchers.IO) { Updater.downloadAndInstall(context.applicationContext, release) }
+    }
+}
+
+private fun openInstaller(context: Context, ready: UpdateState.Ready) {
+    runCatching { context.startActivity(Updater.installIntent(context, ready.apk)) }
+}
+
 /** "Continuum 0.5.0 is available" with an Update button and download progress. */
 @Composable
 fun UpdateCard(refreshKey: Int) {
     val context = LocalContext.current
     val state by Updater.state.collectAsState()
     val scope = rememberCoroutineScope()
-    val release = when (val st = state) {
-        is UpdateState.Available -> st.release
-        is UpdateState.Downloading -> st.release
-        is UpdateState.Failed -> st.release
-        is UpdateState.Ready -> st.release
-        else -> return
-    }
+    val release = state.release() ?: return
     // A finished download opens Android's installer right away (from this visible screen, which
     // every phone allows); the Install button opens it again if it was closed.
     val ready = state as? UpdateState.Ready
-    val openInstaller = { r: UpdateState.Ready ->
-        runCatching { context.startActivity(Updater.installIntent(context, r.apk)) }
-    }
-    LaunchedEffect(ready?.apk) { ready?.let { openInstaller(it) } }
+    LaunchedEffect(ready?.apk) { ready?.let { openInstaller(context, it) } }
     // Re-checked on every return to the app (e.g. from the "Allow from this source" screen).
     val canInstall = remember(refreshKey) { context.packageManager.canRequestPackageInstalls() }
-    val body = when (val st = state) {
-        is UpdateState.Downloading -> stringResource(R.string.update_downloading)
-        is UpdateState.Failed -> stringResource(R.string.update_failed, st.reason)
-        is UpdateState.Ready -> stringResource(R.string.update_ready_body)
-        else -> if (canInstall) stringResource(R.string.update_tap) else stringResource(R.string.update_allow_body)
-    }
     PromptCard(
         Icons.Outlined.SystemUpdate,
         stringResource(R.string.update_title, release.version),
-        body,
+        updateBody(state, canInstall),
         container = MaterialTheme.colorScheme.primaryContainer,
         content = MaterialTheme.colorScheme.onPrimaryContainer,
     ) {
@@ -276,17 +298,73 @@ fun UpdateCard(refreshKey: Int) {
                 modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
             )
         } else if (st is UpdateState.Ready) {
-            PromptButton(stringResource(R.string.update_install)) { openInstaller(st) }
+            PromptButton(stringResource(R.string.update_install)) { openInstaller(context, st) }
         } else {
             PromptButton(stringResource(if (canInstall) R.string.update_now else R.string.update_allow)) {
-                if (!context.packageManager.canRequestPackageInstalls()) {
-                    context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
-                } else {
-                    scope.launch(Dispatchers.IO) { Updater.downloadAndInstall(context.applicationContext, release) }
-                }
+                startUpdate(context, scope, release)
             }
         }
     }
+}
+
+/**
+ * Update icon for the top bar, shown while an update is waiting. It pops the update dialog up
+ * by itself once each time the app is opened; "Not now" leaves just the icon.
+ */
+@Composable
+fun UpdateAction(refreshKey: Int) {
+    val context = LocalContext.current
+    val state by Updater.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    val release = state.release() ?: return
+    var open by rememberSaveable { mutableStateOf(false) }
+    var popped by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(release.version) {
+        if (!popped && state is UpdateState.Available) {
+            popped = true
+            open = true
+        }
+    }
+    IconButton(onClick = { open = true }) {
+        BadgedBox(badge = { Badge() }) {
+            Icon(Icons.Outlined.SystemUpdate, contentDescription = stringResource(R.string.update_title, release.version))
+        }
+    }
+    if (!open) return
+    val canInstall = remember(refreshKey) { context.packageManager.canRequestPackageInstalls() }
+    val st = state
+    AlertDialog(
+        onDismissRequest = { open = false },
+        icon = { Icon(Icons.Outlined.SystemUpdate, contentDescription = null) },
+        title = { Text(stringResource(R.string.update_title, release.version)) },
+        text = {
+            Column {
+                Text(if (st is UpdateState.Available && canInstall) stringResource(R.string.update_dialog_body) else updateBody(st, canInstall))
+                if (st is UpdateState.Downloading) {
+                    LinearProgressIndicator(
+                        progress = { (st.done.toFloat() / release.size.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            when (st) {
+                is UpdateState.Downloading -> TextButton(onClick = { open = false }) { Text(stringResource(R.string.update_hide)) }
+                is UpdateState.Ready -> TextButton(onClick = { open = false; openInstaller(context, st) }) {
+                    Text(stringResource(R.string.update_install))
+                }
+                else -> TextButton(onClick = {
+                    // Allowing first leaves the dialog: coming back re-checks canInstall.
+                    if (canInstall) open = false
+                    startUpdate(context, scope, release)
+                }) { Text(stringResource(if (canInstall) R.string.update_now else R.string.update_allow)) }
+            }
+        },
+        dismissButton = {
+            if (st !is UpdateState.Downloading) TextButton(onClick = { open = false }) { Text(stringResource(R.string.not_now)) }
+        },
+    )
 }
 
 /**

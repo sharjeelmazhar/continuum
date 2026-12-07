@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
         io.github.sharjeelmazhar.continuum.dev.BankingMode.heal(this)
         resumeTick.intValue++
         // Also covers phones that aren't paired yet (the background service only runs when paired).
-        Thread { Updater.check(applicationContext) }.start()
+        Thread { Updater.check(applicationContext, maxAgeMs = Updater.ON_OPEN_MS) }.start()
         // Opening the app retries at once (e.g. after granting a permission in Settings).
         if (PairedStore(this).load() != null) ContinuumService.start(this)
     }
