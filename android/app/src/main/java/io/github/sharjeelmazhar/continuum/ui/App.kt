@@ -141,7 +141,7 @@ fun App(externalLink: MutableState<String?>, resumeTick: Int, showSettings: Muta
         AlertDialog(
             onDismissRequest = { localNetworkDenied = false },
             title = { Text(stringResource(R.string.local_network_title)) },
-            text = { Text(stringResource(R.string.local_network_body)) },
+            text = { FormattedText(stringResource(R.string.local_network_body)) },
             confirmButton = { TextButton(onClick = { localNetworkDenied = false }) { Text(stringResource(R.string.ok)) } },
         )
     }
@@ -158,7 +158,7 @@ fun App(externalLink: MutableState<String?>, resumeTick: Int, showSettings: Muta
             title = { Text(if (uri != null) stringResource(R.string.confirm_pair_title, uri.name.ifEmpty { "this computer" }) else stringResource(R.string.bad_link_title)) },
             text = {
                 if (uri == null) {
-                    Text(stringResource(R.string.bad_link_body))
+                    Text(html(stringResource(R.string.bad_link_body)))
                 } else {
                     Column {
                         Text(stringResource(R.string.confirm_pair_body))

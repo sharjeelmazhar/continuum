@@ -166,7 +166,7 @@ fun PromptCard(
                 Column(Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.titleMedium, color = text)
                     Spacer(Modifier.height(4.dp))
-                    Text(body, style = MaterialTheme.typography.bodyMedium, color = text.copy(alpha = if (text == content) 1f else 0.8f))
+                    Text(html(body), style = MaterialTheme.typography.bodyMedium, color = text.copy(alpha = if (text == content) 1f else 0.8f))
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -349,7 +349,7 @@ fun UpdateAction(refreshKey: Int) {
         title = { Text(stringResource(R.string.update_title, release.version)) },
         text = {
             Column {
-                Text(if (st is UpdateState.Available && canInstall) stringResource(R.string.update_dialog_body) else updateBody(st, canInstall))
+                FormattedText(if (st is UpdateState.Available && canInstall) stringResource(R.string.update_dialog_body) else updateBody(st, canInstall))
                 if (st is UpdateState.Downloading) {
                     LinearProgressIndicator(
                         progress = { (st.done.toFloat() / release.size.coerceAtLeast(1)).coerceIn(0f, 1f) },

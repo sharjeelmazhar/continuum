@@ -185,7 +185,7 @@ fun FeaturesSection(refreshKey: Int) {
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
                     Text(f.title, style = MaterialTheme.typography.titleSmall)
-                    Text(f.hint!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(html(f.hint!!), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton(onClick = { openAppInfo(context) }) { Text(stringResource(R.string.open_app_info)) }
                 }
             }

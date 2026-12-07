@@ -21,7 +21,7 @@
     <string name="confirm_pair_address">Computer address: %1$s</string>
     <string name="confirm_pair_replaces">This replaces %1$s. Your phone will stop connecting to it.</string>
     <string name="bad_link_title">This link can\'t be used</string>
-    <string name="bad_link_body">It isn\'t a valid Continuum pairing code. Click “Pair a Phone” on your computer to get a new one.</string>
+    <string name="bad_link_body">It isn\'t a valid Continuum pairing code. Click &lt;b&gt;Pair a Phone&lt;/b&gt; on your computer to get a new one.</string>
 
     <string name="camera_needed">Continuum needs the camera to scan the pairing code on your computer. Nothing is recorded or saved.</string>
     <string name="allow_camera">Allow camera</string>
@@ -46,7 +46,7 @@
     <string name="open_autostart">Open Autostart settings</string>
     <string name="no_network">Waiting for Wi-Fi. It reconnects by itself when you\'re back on the same network.</string>
     <string name="local_network_title">Allow “Nearby devices”</string>
-    <string name="local_network_body">Continuum needs this to find and talk to your computer on your Wi-Fi. Nothing leaves your home network. Scan the code again and tap Allow.</string>
+    <string name="local_network_body">Continuum needs this to find and talk to your computer on your Wi-Fi. Nothing leaves your home network.\n\n1. Scan the code again.\n2. Tap &lt;b&gt;Allow&lt;/b&gt; when Android asks.</string>
     <string name="local_network_missing">Continuum isn\'t allowed to use your local network. Open Settings › Apps › Continuum › Permissions and allow “Nearby devices”.</string>
     <string name="ok">OK</string>
     <string name="done">Done</string>
@@ -116,7 +116,7 @@
     <string name="update_downloading">Downloading…</string>
     <string name="update_failed">The update didn\'t finish: %1$s</string>
     <string name="update_allow">Allow updates</string>
-    <string name="update_allow_body">Android needs your OK once: switch on “Allow from this source” for Continuum, then come back and tap Update.</string>
+    <string name="update_allow_body">Android needs your OK once:\n\n1. Tap &lt;b&gt;Allow updates&lt;/b&gt;.\n2. Switch on &lt;b&gt;Allow from this source&lt;/b&gt; for Continuum.\n3. Come back here and tap &lt;b&gt;Update&lt;/b&gt;.</string>
 
     <string name="features_title">On your computer</string>
     <string name="feature_photos">Gallery</string>
@@ -129,19 +129,19 @@
     <string name="feature_notifs_body">See phone notifications on the computer</string>
     <string name="feature_files">Files</string>
     <string name="feature_files_body">Browse phone storage from the computer</string>
-    <string name="feature_photos_details">See all your phone\'s photos and videos on the computer, newest first.\n\n• On the computer, open Continuum and choose Gallery.\n• Open a photo to see it full size, or copy it and paste it anywhere.\n• Save photos and videos to the computer in one click.\n\nPhotos are read only when the computer asks for them, over your encrypted connection. Nothing is uploaded to the internet.</string>
-    <string name="feature_files_details">Browse your phone\'s storage from the computer, like a USB drive but over Wi-Fi.\n\n• On the computer, choose Phone Storage.\n• Open folders and download any file to the computer.\n• To send files the other way, use Send Files.\n\nAndroid calls this permission “All files access”. Continuum uses it only while you browse from your paired computer.</string>
-    <string name="feature_messages_details">Read and reply to your text messages (SMS) from the computer.\n\n• On the computer, choose Messages to see your conversations.\n• Type a reply there; your phone sends it as a normal text.\n\nMessages go only between your phone and your paired computer. They are never stored on a server.</string>
-    <string name="feature_notifs_details">See your phone\'s notifications on the computer as they arrive.\n\n• Reply to chats right from the notification, where the app allows it.\n• Use the notification\'s buttons, or dismiss it on the computer and it goes from the phone too.\n\nAndroid calls this permission “Notification access”. Notifications go only to your paired computer.</string>
+    <string name="feature_photos_details">See all your phone\'s photos and videos on the computer, newest first.\n\n• On the computer, open Continuum and choose &lt;b&gt;Gallery&lt;/b&gt;.\n• Open a photo to see it full size, or copy it and paste it anywhere.\n• Save photos and videos to the computer in one click.\n\nPhotos are read only when the computer asks for them, over your encrypted connection. Nothing is uploaded to the internet.</string>
+    <string name="feature_files_details">Browse your phone\'s storage from the computer, like a USB drive but over Wi-Fi.\n\n• On the computer, choose &lt;b&gt;Phone Storage&lt;/b&gt;.\n• Open folders and download any file to the computer.\n• To send files the other way, use &lt;b&gt;Send Files&lt;/b&gt;.\n\nAndroid calls this permission &lt;b&gt;All files access&lt;/b&gt;. Continuum uses it only while you browse from your paired computer.</string>
+    <string name="feature_messages_details">Read and reply to your text messages (SMS) from the computer.\n\n• On the computer, choose &lt;b&gt;Messages&lt;/b&gt; to see your conversations.\n• Type a reply there; your phone sends it as a normal text.\n\nMessages go only between your phone and your paired computer. They are never stored on a server.</string>
+    <string name="feature_notifs_details">See your phone\'s notifications on the computer as they arrive.\n\n• Reply to chats right from the notification, where the app allows it.\n• Use the notification\'s buttons, or dismiss it on the computer and it goes from the phone too.\n\nAndroid calls this permission &lt;b&gt;Notification access&lt;/b&gt;. Notifications go only to your paired computer.</string>
     <string name="feature_allow">Allow</string>
     <string name="feature_state_allowed">Allowed</string>
     <string name="feature_state_some">Partly allowed: only the photos you picked</string>
     <string name="feature_state_missing">Not allowed yet</string>
     <string name="feature_allowed">Allowed</string>
     <string name="feature_some">Some</string>
-    <string name="feature_blocked">Android won\'t ask again. Tap App info › Permissions and allow it there.</string>
-    <string name="feature_restricted">Blocked? Tap App info › ⋮ (top right) › “Allow restricted settings”, then Permissions › SMS.</string>
-    <string name="feature_notifs_hint">Switch greyed out? Tap App info › ⋮ (top right) › “Allow restricted settings”, then try again.</string>
+    <string name="feature_blocked">&lt;b&gt;Android won’t ask again.&lt;/b&gt; Tap &lt;b&gt;App info&lt;/b&gt; › &lt;b&gt;Permissions&lt;/b&gt; and allow it there.</string>
+    <string name="feature_restricted">&lt;b&gt;Blocked?&lt;/b&gt; Tap &lt;b&gt;App info&lt;/b&gt; › &lt;b&gt;⋮&lt;/b&gt; (top right) › &lt;b&gt;Allow restricted settings&lt;/b&gt;, then &lt;b&gt;Permissions&lt;/b&gt; › &lt;b&gt;SMS&lt;/b&gt;.</string>
+    <string name="feature_notifs_hint">&lt;b&gt;Switch greyed out?&lt;/b&gt; Tap &lt;b&gt;App info&lt;/b&gt; › &lt;b&gt;⋮&lt;/b&gt; (top right) › &lt;b&gt;Allow restricted settings&lt;/b&gt;, then try again.</string>
     <string name="notif_listener_label">Continuum: show notifications on your computer</string>
     <string name="channel_find">Find my phone</string>
     <string name="channel_pings">Alerts from your computer</string>
@@ -185,7 +185,7 @@
     <string name="set_up">Set up</string>
     <string name="not_now">Not now</string>
     <string name="keep_connected_short">Allow Continuum to run when the app is closed, so your phone and computer stay connected.</string>
-    <string name="keep_connected_short_xiaomi">Xiaomi phones close background apps. Allow background running and turn on “Autostart” for Continuum.</string>
+    <string name="keep_connected_short_xiaomi">Xiaomi phones close background apps. Allow background running and turn on &lt;b&gt;Autostart&lt;/b&gt; for Continuum.</string>
 
     <!-- Settings -->
     <string name="settings_computer">Your computer</string>
@@ -221,7 +221,7 @@
     <string name="website_url" translatable="false">https://sharjeelmazhar.github.io/continuum/</string>
     <string name="website_label" translatable="false">sharjeelmazhar.github.io/continuum</string>
     <string name="opens_in_android_settings">Opens Android settings</string>
-    <string name="update_ready_body">Downloaded and checked. Tap Install, then confirm on the next screen.</string>
+    <string name="update_ready_body">Downloaded and checked. Tap &lt;b&gt;Install&lt;/b&gt;, then confirm on the next screen.</string>
     <string name="update_install">Install</string>
     <string name="update_hide">Hide</string>
     <string name="update_dialog_body">A newer version is ready to download. Your pairing and settings stay as they are.</string>
@@ -247,7 +247,7 @@
     <string name="settings_remote_control">Control from the computer</string>
     <string name="settings_remote_control_on">On: the computer’s mouse and keyboard work while mirroring. Tap to turn it off.</string>
     <string name="settings_remote_control_off">Off: the computer only shows your screen</string>
-    <string name="settings_mirroring_hint">Click Mirror in Continuum on the computer. The first time, the phone asks you to allow screen sharing. No developer options or USB debugging needed.</string>
+    <string name="settings_mirroring_hint">Click &lt;b&gt;Mirror&lt;/b&gt; in Continuum on the computer. The first time, the phone asks you to allow screen sharing. No developer options or USB debugging needed.</string>
     <string name="remote_control_step1">Tap &lt;b&gt;Turn on&lt;/b&gt; below.</string>
     <string name="remote_control_step2">Tap &lt;b&gt;Continuum remote control&lt;/b&gt; (on some phones it’s under &lt;b&gt;Downloaded apps&lt;/b&gt; or &lt;b&gt;Installed services&lt;/b&gt;) and switch it &lt;b&gt;on&lt;/b&gt;.</string>
     <string name="remote_control_after">The computer can use the phone only while its screen is mirrored.</string>
@@ -256,17 +256,15 @@
     <string name="banking_on">On: developer options, USB debugging and Continuum’s helpers are off, so banking apps open</string>
     <string name="banking_off">Off: developer options are on (banking apps may refuse to open)</string>
     <string name="banking_setup_summary">One tap to switch developer options and USB debugging off for banking apps, and back on</string>
-    <string name="banking_hint">Tip: add the Banking mode tile to Quick Settings (pull down twice › edit ✎). If a banking app was already open, close and reopen it.</string>
+    <string name="banking_hint">&lt;b&gt;Tip:&lt;/b&gt; add the Banking mode tile to Quick Settings (pull down twice › edit ✎). If a banking app was already open, close and reopen it.</string>
     <string name="banking_add_tile">Add to Quick Settings</string>
     <string name="banking_add_tile_summary">Switch banking mode from the notification shade with one tap</string>
     <string name="banking_open_dev">Open developer options</string>
     <string name="banking_open_dev_summary">Switch them off by hand</string>
     <string name="banking_setup_title">Set up banking mode</string>
-    <string name="banking_setup_body">Android lets an app switch developer options only after a one-time permission from a computer:
-1. Keep USB debugging on and connect the phone to the computer with a USB cable.
-2. On the computer, run the command below (from Android platform tools).
-3. Come back here: the switch appears. It keeps working after you turn USB debugging off.
-On Xiaomi phones, also turn on “USB debugging (Security settings)” in developer options before step 2.</string>
+    <string name="banking_setup_body">Android lets an app switch developer options only after a one-time permission from a computer.\n\n1. Keep &lt;b&gt;USB debugging&lt;/b&gt; on and connect the phone to the computer with a USB cable.\n2. On the computer, run the command below (it comes with Android platform tools).\n3. Come back here: the switch appears. It keeps working after you turn USB debugging off.</string>
+    <string name="banking_xiaomi_title">Xiaomi phones</string>
+    <string name="banking_xiaomi_body">Before step 2, also turn on &lt;b&gt;USB debugging (Security settings)&lt;/b&gt; in developer options.</string>
     <string name="banking_copy_command">Copy command</string>
     <string name="banking_copied">Command copied</string>
     <string name="banking_on_toast">Banking mode on: developer options, USB debugging and Continuum’s helpers are off. Reopen your banking app.</string>

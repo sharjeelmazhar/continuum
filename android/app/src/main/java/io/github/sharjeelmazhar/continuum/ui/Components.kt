@@ -83,24 +83,26 @@ fun IconBadge(icon: ImageVector, tint: Color = MaterialTheme.colorScheme.onSecon
  */
 @Composable
 fun FormattedText(text: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         text.split("\n\n").forEach { block ->
             val lines = block.split("\n")
-            if (lines.all { it.startsWith("• ") }) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            when {
+                lines.all { it.startsWith("• ") } -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     lines.forEach { line ->
                         Row {
                             Text("•", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(16.dp))
-                            Text(line.removePrefix("• "), style = MaterialTheme.typography.bodyMedium)
+                            Text(html(line.removePrefix("• ")), style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                 }
-            } else {
-                Text(block, style = MaterialTheme.typography.bodyMedium)
+                lines.all { NUMBERED.containsMatchIn(it) } -> SetupStepList(lines.map { NUMBERED.replace(it, "") })
+                else -> Text(html(block), style = MaterialTheme.typography.bodyMedium)
             }
         }
     }
 }
+
+private val NUMBERED = Regex("^\\d+\\. ")
 
 /** One settings row: icon, title, optional summary, and something at the end (switch, status). */
 @Composable
@@ -174,7 +176,7 @@ private fun RowFrame(
 @Composable
 fun GroupFootnote(text: String) {
     Text(
-        text,
+        html(text),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 32.dp, end = 32.dp, top = 8.dp),

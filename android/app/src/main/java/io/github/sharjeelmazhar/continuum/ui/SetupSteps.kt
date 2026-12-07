@@ -20,8 +20,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.fromHtml
 import androidx.compose.ui.unit.dp
 
-/** A string resource written with &lt;b&gt;…&lt;/b&gt; markup, turned into styled text. */
-fun html(text: String) = AnnotatedString.fromHtml(text)
+/** A string resource written with &lt;b&gt;…&lt;/b&gt; markup (and plain line breaks), turned into styled text. */
+fun html(text: String) = AnnotatedString.fromHtml(text.replace("\n", "<br>"))
 
 /** Numbered setup steps: a small numbered circle, then the step text (bold allowed via [html]). */
 @Composable

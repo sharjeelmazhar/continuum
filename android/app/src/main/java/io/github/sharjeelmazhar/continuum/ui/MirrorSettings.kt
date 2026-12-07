@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -154,10 +158,19 @@ fun BankingGroup(resumeTick: Int) {
             icon = { Icon(Icons.Outlined.AccountBalance, contentDescription = null) },
             title = { Text(stringResource(R.string.banking_setup_title)) },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(stringResource(R.string.banking_setup_body))
-                    Spacer(Modifier.height(12.dp))
-                    SelectionContainer { Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    FormattedText(stringResource(R.string.banking_setup_body))
+                    SelectionContainer {
+                        Text(
+                            command,
+                            Modifier.fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(12.dp))
+                                .padding(12.dp),
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (isXiaomi) SetupNote(stringResource(R.string.banking_xiaomi_title), stringResource(R.string.banking_xiaomi_body))
                 }
             },
             confirmButton = {
