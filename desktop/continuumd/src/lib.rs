@@ -8,6 +8,7 @@ pub mod keepalive;
 pub mod mdns;
 pub mod menus;
 pub mod mirror;
+pub mod mutes;
 pub mod notify;
 pub mod outbox;
 pub mod phone;

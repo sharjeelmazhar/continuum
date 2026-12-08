@@ -75,6 +75,8 @@ pub struct Daemon {
     pub requests: Requests,
     pub notifications: Notifications,
     pub mirrors: crate::mirror::Mirrors,
+    /// Paused notifications and muted apps.
+    pub mutes: crate::mutes::Mutes,
     pub identity: Identity,
     pub name: String,
     pub device_type: DeviceType,
@@ -103,6 +105,7 @@ impl Daemon {
             requests: Requests::default(),
             notifications: Notifications::default(),
             mirrors: crate::mirror::Mirrors::default(),
+            mutes: crate::mutes::Mutes::load(store.dir().to_owned()),
             identity,
             name,
             device_type,

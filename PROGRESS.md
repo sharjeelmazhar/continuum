@@ -24,7 +24,7 @@
   key env vars (see CLAUDE.local.md); deb: first 41 lines of packaging/build-packages.sh.
 - **Distro test (resumable):** serve a local site first (`/data2/vms/continuum-test/site`, built with packaging/build-packages.sh + build-repos.sh + website/install.sh; `python3 -m http.server 8000 --bind 192.168.122.1 -d /data2/vms/continuum-test/site`), then `VM_DIR=/data2/vms KEEP=1 SITE=http://192.168.122.1:8000 scripts/test-distros.sh`; after release, without SITE (fedora, arch, ubuntu GNOME VMs; reruns skip finished steps; results in /data2/vms/continuum-test/<distro>/result.txt).
 - **Notification test (VMs):** `VM_DIR=… ADB="… -s <serial>" scripts/test-notifications-vm.sh ubuntu|fedora` (VM running, emulator on adb; machine-specific values in CLAUDE.local.md). It pairs the emulator with the VM, replacing its pairing: pair it back with this PC afterwards.
-- **Next task:** owner updates the Redmi (in-app updater) and this PC to 0.5.14 and checks
+- **Next task:** release the pause/mute feature (0.5.17) after testing the GNOME Quick Settings switch in a nested shell. Then: owner updates the Redmi (in-app updater) and this PC to 0.5.14 and checks
   Messages with the Redmi's own SMS app (delete/archive a chat on the phone, reply, new message).
   Ideas left out for now (need owner OK): search of all phone contacts in New message (new
   request), dual-SIM choice when no default SMS SIM is set. From 0.5.13: clear a transfer's
@@ -65,7 +65,7 @@
 | M4 | Send files phone → PC (share sheet, device icon) | ✅ |
 | M5 | Send files PC → phone (Nautilus right-click) | ✅ |
 | M6 | Universal clipboard | ✅ (real-phone check of auto copy pending) |
-| M7 | Notifications (allowlist, quick reply) | 🟡 mirror, popup Reply, dismiss done; allowlist next |
+| M7 | Notifications (allowlist, quick reply) | 🟡 mirror, popup Reply, dismiss, pause/mute on the PC done; phone-side allowlist next |
 | M8 | Calls (iOS-style banner, accept/decline) | ☐ |
 | M9 | Phone mirroring (borderless rounded window) | ✅ v0.5.9-0.5.10 (latency measurement, Samsung test left) |
 | M10 | Settings, shell tile, find phone, media | ☐ |
@@ -73,6 +73,7 @@
 | M11 | Hardening and release | ☐ |
 
 ## Log (newest first)
+- 8 December 2026: Pause/mute phone notifications on the computer (desktop only, no APK change). Daemon `mutes.rs` (`mutes.json`, atomic, unix-time expiries so pauses survive restarts; >100 years = forever for JS callers); D-Bus `Mutes`, `PauseNotifications(t)`, `MuteApp(sst)` + `mutes.changed` phone event. Held-back popups still list in the app. Popups get a "Mute 1 Hour" button (kept within GNOME's first three), its confirmation offers Undo / Mute Always. App: bell menu in the Notifications header (10 min, 1 h, until 8 AM, until turned back on, muted apps), Resume banner, per-card ⋮ menu and right-click (1 h, until 8 AM, always / unmute), "· Muted" label. GNOME extension: "Pause Phone Notifications" switch in the Quick Settings menu (syntax-checked only, not yet run in a shell). Tested: unit + private-bus integration test; live with the emulator and Redmi (popup button present, no popups while paused/muted); menus clicked in Xvfb. Not released yet.
 - 7 December 2026: Android guidance reworked: one formatter (`FormattedText`, `SetupStepList`, `SetupNote` in ui/SetupSteps.kt) gives bold key words (strings use escaped `<b>` markup, shown through `html()`), numbered step badges and tip boxes. Clipboard and remote-control setup add the Xiaomi "Danger" countdown step on Xiaomi/Redmi/POCO. v0.5.16. Checked on the emulator, the Xiaomi step not yet on the Redmi.
 - 7 December 2026: v0.5.15. Accessibility helpers kept switching off on the Redmi: (1) a force-stop (MIUI memory cleaning) makes Android drop the app's accessibility services (seen on the Android 17 emulator: `am force-stop` empties enabled_accessibility_services); (2) Banking mode paused them and never restored them when debugging came back on another way than its switch. Now, with the WRITE_SECURE_SETTINGS grant, the app remembers which helpers the user wants (on connect; a switch-off in Settings calls onUnbind and is respected, a kill doesn't) and `BankingMode.heal` puts them back on app open, service start, boot and whenever debugging settings change; debugging back on by hand ends banking mode's pause. Emulator: force-stop → back in ~2 s; user switch-off stays off; banking tile on → emulator restart with adb on → both restored. Updates: opening the app re-checks GitHub if the last check is >1 h old, pops up "Continuum X is available" once per opening; "Not now" leaves a badged update icon next to the gear that reopens it (Update → download → Android installer verified on the emulator). MDPT updated to 0.5.14 via apt.
 - 7 December 2026: v0.5.14 released (APK, bundle, deb/rpm/Arch, repos, website); CI and Release passed first time.

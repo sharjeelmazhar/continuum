@@ -74,6 +74,8 @@ pub struct Notifier {
     phone: Mutex<HashMap<String, u32>>,
     /// Popup → (device id, phone notification key), for its Reply and action buttons.
     popups: Mutex<HashMap<u32, (String, String)>>,
+    /// Popup (or its "muted" confirmation) → (mute key, app label), for Mute and Undo.
+    muting: Mutex<HashMap<u32, (String, String)>>,
     tokens: Mutex<HashMap<u32, String>>,
     /// Live progress notifications we opened for transfers (closed when they end); 0 while a
     /// share's own notification shows the progress.
@@ -106,6 +108,7 @@ impl Notifier {
             in_progress: Mutex::new(HashMap::new()),
             phone: Mutex::new(HashMap::new()),
             popups: Mutex::new(HashMap::new()),
+            muting: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             closed: Mutex::new(Default::default()),
@@ -173,6 +176,8 @@ impl Notifier {
                     .cloned();
                 if let Some(files) = files {
                     me.act(args.action_key, &files).await;
+                } else if matches!(args.action_key, "mute" | "mute-always" | "unmute") {
+                    me.mute_action(args.id, args.action_key).await;
                 } else {
                     me.phone_action(args.id, args.action_key).await;
                 }
@@ -376,6 +381,72 @@ impl Notifier {
         }
     }
 
+    /// Mute buttons: "Mute 1 Hour" on a phone popup, then "Undo" / "Mute Always" on the
+    /// confirmation that replaces it.
+    async fn mute_action(&self, id: u32, action: &str) {
+        let Some((key, name)) = locked(&self.muting).get(&id).cloned() else {
+            return;
+        };
+        let mutes = &self.daemon.mutes;
+        let (summary, body, buttons): (String, &str, &[&str]) = match action {
+            "mute" => {
+                mutes.mute(&key, &name, MUTE_BUTTON.as_secs());
+                (
+                    format!("{name} muted for 1 hour"),
+                    "Its phone notifications won't pop up on this computer. They still show in Continuum.",
+                    &["unmute", "Undo", "mute-always", "Mute Always"],
+                )
+            }
+            "mute-always" => {
+                mutes.mute(&key, &name, crate::mutes::FOREVER);
+                (
+                    format!("{name} muted"),
+                    "Until you unmute it in Continuum → Notifications.",
+                    &["unmute", "Undo"],
+                )
+            }
+            _ => {
+                mutes.mute(&key, &name, 0);
+                (format!("{name} unmuted"), "", &[])
+            }
+        };
+        self.mutes_changed();
+        let hints = HashMap::from([
+            ("desktop-entry", Value::from(APP_ID)),
+            ("transient", Value::from(true)),
+            ("urgency", Value::from(0u8)),
+        ]);
+        let shown = self
+            .proxy
+            .notify(
+                "Continuum",
+                0,
+                APP_ID,
+                &summary,
+                body,
+                buttons,
+                hints,
+                if buttons.is_empty() { 3000 } else { -1 },
+            )
+            .await;
+        if let Ok(new) = shown {
+            let mut m = locked(&self.muting);
+            if m.len() > 500 {
+                m.clear();
+            }
+            m.insert(new, (key, name));
+        }
+    }
+
+    /// Tells the app (Notifications page) that the paused/muted state changed.
+    pub fn mutes_changed(&self) {
+        self.daemon.emit(crate::state::Event::Phone {
+            device: String::new(),
+            kind: "mutes.changed".into(),
+            body: "{}".into(),
+        });
+    }
+
     /// Runs an action of the Continuum app (org.gtk.Actions), starting the app if needed;
     /// with `background`, a freshly started app shows no main window.
     async fn activate_app(
@@ -471,7 +542,7 @@ impl Notifier {
             self.on_phone_notification_removed(device_id, &n.key).await;
             return;
         }
-        if n.silent {
+        if n.silent || !self.daemon.mutes.allows(&n.pkg, &n.app) {
             return;
         }
         let slot = format!("{device_id}/{}", n.key);
@@ -513,6 +584,9 @@ impl Notifier {
         for (i, title) in n.actions.iter().enumerate() {
             actions.extend([format!("act{i}"), title.clone()]);
         }
+        // GNOME shows the first three buttons: Mute stays among them.
+        let at = 2 + 2 * ((actions.len() - 2) / 2).min(2);
+        actions.splice(at..at, ["mute".to_owned(), "Mute 1 Hour".to_owned()]);
         let actions: Vec<&str> = actions.iter().map(String::as_str).collect();
         if let Ok(id) = self
             .proxy
@@ -534,6 +608,14 @@ impl Notifier {
                     p.clear();
                 }
                 p.insert(id, (device_id.to_owned(), n.key.clone()));
+            }
+            {
+                let mut m = locked(&self.muting);
+                if m.len() > 500 {
+                    m.clear();
+                }
+                let label = if n.app.is_empty() { &summary } else { &n.app };
+                m.insert(id, (crate::mutes::app_key(&n.pkg, &n.app), label.clone()));
             }
             tracing::debug!("popup {id} for {slot}");
             {
@@ -740,6 +822,8 @@ pub(crate) fn file_uri(path: &Path) -> String {
     out
 }
 
+/// How long a popup's "Mute 1 Hour" button mutes its app.
+const MUTE_BUTTON: std::time::Duration = std::time::Duration::from_secs(3600);
 const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a reply from the desktop, how long the phone's repost of that chat (unchanged, or
 /// showing the reply) stays quiet. A new message from the other person always shows. Phones

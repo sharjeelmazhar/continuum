@@ -330,6 +330,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     content_header.pack_end(&refresh);
     content_header.pack_end(&crate::transfers::button(&ctx));
     content_header.pack_end(&notifications.clear);
+    content_header.pack_end(&notifications.quiet);
     content_header.pack_end(&photos.fit);
     let content_view = adw::ToolbarView::new();
     content_view.add_top_bar(&content_header);
@@ -647,6 +648,7 @@ fn show_page(ui: &Rc<Ui>, name: &str, force: bool) {
     ui.notifications
         .clear
         .set_visible(name == "notifications" && ui.notifications.badge.is_visible());
+    ui.notifications.quiet.set_visible(name == "notifications");
     if ui.nav.selected_row().map(|r| r.index()) != Some(i as i32)
         && let Some(row) = ui.nav.row_at_index(i as i32)
     {
@@ -780,6 +782,10 @@ async fn start(ui: Rc<Ui>) {
         glib::spawn_future_local(async move {
             while let Some(signal) = events.next().await {
                 let Ok(args) = signal.args() else { continue };
+                if args.kind == "mutes.changed" {
+                    notifications::reload(&ui.notifications);
+                    continue;
+                }
                 if ui.ctx.device().map(|d| d.id) != Some(args.id.to_string()) {
                     continue;
                 }

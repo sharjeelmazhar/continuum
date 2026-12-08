@@ -26,6 +26,7 @@ struct Note {
     summary: String,
     body: String,
     urgency: Option<u8>,
+    actions: Vec<String>,
 }
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ impl Fake {
         _app_icon: &str,
         summary: &str,
         body: &str,
-        _actions: Vec<String>,
+        actions: Vec<String>,
         hints: HashMap<String, OwnedValue>,
         _expire_timeout: i32,
     ) -> u32 {
@@ -57,6 +58,7 @@ impl Fake {
             summary: summary.into(),
             body: body.into(),
             urgency: hints.get("urgency").and_then(|v| u8::try_from(v).ok()),
+            actions,
         };
         // GNOME: replacing a notification that is still there keeps its id; otherwise new one.
         if replaces_id != 0 && s.notes.contains_key(&replaces_id) {
@@ -88,6 +90,9 @@ impl Fake {
 
     #[zbus(signal)]
     async fn notification_closed(e: &SignalEmitter<'_>, id: u32, reason: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn action_invoked(e: &SignalEmitter<'_>, id: u32, action_key: &str) -> zbus::Result<()>;
 }
 
 struct Bus {
@@ -365,5 +370,129 @@ async fn cleared_progress_comes_back_once_with_real_speed() {
     let _ = (fa.await, fb.await);
     drop((Arc::into_inner(a).unwrap(), Arc::into_inner(b).unwrap()));
     eventually("both closed", || server.progress().is_empty()).await;
+    drop(bus);
+}
+
+/// Paused notifications and muted apps don't pop up; the popup's "Mute 1 Hour" button (always
+/// among the three GNOME shows) mutes its app and offers Undo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_and_muted_apps_do_not_pop_up() {
+    use continuum_proto::message::PhoneNotification;
+    let Some(bus) = private_bus() else {
+        eprintln!("dbus-daemon not installed: skipped");
+        return;
+    };
+    let shown = Arc::new(Mutex::new(Shown::default()));
+    let server_conn = connection::Builder::address(bus.address.as_str())
+        .name("org.freedesktop.Notifications")
+        .serve_at(PATH, Fake(shown.clone()))
+        .build()
+        .await
+        .unwrap();
+    let server = Server {
+        shown,
+        conn: server_conn,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().to_path_buf()).unwrap();
+    let identity = store.identity().unwrap();
+    let daemon = Daemon::new(
+        store,
+        identity,
+        "Test Desktop".into(),
+        DeviceType::Desktop,
+        dir.path().join("Downloads"),
+    );
+    let client = connection::Builder::address(bus.address.as_str())
+        .build()
+        .await
+        .unwrap();
+    let notifier = Notifier::new(&client, daemon.clone()).await.unwrap();
+    let post = |key: &str, pkg: &str, app: &str, actions: &[&str]| PhoneNotification {
+        key: key.into(),
+        pkg: pkg.into(),
+        app: app.into(),
+        title: "Ali".into(),
+        text: format!("hello from {app}"),
+        time: 1,
+        icon: String::new(),
+        reply: true,
+        actions: actions.iter().map(|a| a.to_string()).collect(),
+        silent: false,
+        own: false,
+    };
+    let chat = |key: &str| post(key, "com.chat", "Chat", &["Mark as read", "Archive"]);
+    let count = |s: &Server, app: &str| {
+        s.notes()
+            .values()
+            .filter(|n| n.body.contains(&format!("from {app}")))
+            .count()
+    };
+
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &chat("1"))
+        .await;
+    let (popup, note) = server.notes().into_iter().next().unwrap();
+    // Buttons after "default": Reply, Mark as read, Mute 1 Hour, Archive.
+    let buttons: Vec<&str> = note
+        .actions
+        .iter()
+        .skip(3)
+        .step_by(2)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(buttons, ["Reply", "Mark as read", "Mute 1 Hour", "Archive"]);
+
+    // Pause all: nothing pops up, until resumed.
+    daemon.mutes.pause(continuumd::mutes::FOREVER);
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &chat("2"))
+        .await;
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &post("3", "com.mail", "Mail", &[]))
+        .await;
+    assert_eq!(server.notes().len(), 1);
+    daemon.mutes.pause(0);
+
+    // "Mute 1 Hour" on the popup: Chat is muted, a confirmation offers Undo.
+    let e = SignalEmitter::new(&server.conn, PATH).unwrap();
+    Fake::action_invoked(&e, popup, "mute").await.unwrap();
+    eventually("muted", || !daemon.mutes.allows("com.chat", "Chat")).await;
+    eventually("confirmation", || {
+        server
+            .notes()
+            .values()
+            .any(|n| n.summary == "Chat muted for 1 hour")
+    })
+    .await;
+    let (confirm, note) = server
+        .notes()
+        .into_iter()
+        .find(|(_, n)| n.summary == "Chat muted for 1 hour")
+        .unwrap();
+    assert_eq!(
+        note.actions,
+        ["unmute", "Undo", "mute-always", "Mute Always"]
+    );
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &chat("4"))
+        .await;
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &post("5", "com.mail", "Mail", &[]))
+        .await;
+    assert_eq!(count(&server, "Chat"), 1, "muted app popped up");
+    assert_eq!(count(&server, "Mail"), 1);
+    let until = daemon.mutes.get().apps["com.chat"].until;
+    let left = until - continuumd::mutes::now();
+    assert!((3590..=3600).contains(&left), "{left}");
+
+    // Undo: Chat pops up again; the mute was saved to disk meanwhile.
+    Fake::action_invoked(&e, confirm, "unmute").await.unwrap();
+    eventually("unmuted", || daemon.mutes.allows("com.chat", "Chat")).await;
+    notifier
+        .on_phone_notification("dev", "Pixel 8", &chat("6"))
+        .await;
+    assert_eq!(count(&server, "Chat"), 2);
+    assert!(dir.path().join("mutes.json").exists());
     drop(bus);
 }

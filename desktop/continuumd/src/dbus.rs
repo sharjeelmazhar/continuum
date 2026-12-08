@@ -27,6 +27,14 @@ pub struct Api {
 }
 
 impl Api {
+    fn mutes_changed(&self) {
+        self.daemon.emit(Event::Phone {
+            device: String::new(),
+            kind: "mutes.changed".into(),
+            body: "{}".into(),
+        });
+    }
+
     async fn download(
         &self,
         id: &str,
@@ -240,6 +248,26 @@ impl Api {
         let target = target_dir.join(unique);
         std::fs::copy(&cached, &target).map_err(fail)?;
         Ok(target.to_string_lossy().into_owned())
+    }
+
+    /// Paused phone notifications and muted apps, as JSON: `{"paused_until": unix seconds
+    /// (0 = not paused, 18446744073709551615 = until resumed), "apps": {key: {"name", "until"}}}`.
+    fn mutes(&self) -> String {
+        serde_json::to_string(&self.daemon.mutes.get()).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Holds back popups of every phone notification for `seconds` (u64::MAX: until resumed;
+    /// 0: resume now). They still reach the Notifications page.
+    fn pause_notifications(&self, seconds: u64) {
+        self.daemon.mutes.pause(seconds);
+        self.mutes_changed();
+    }
+
+    /// Mutes one phone app's popups for `seconds` (u64::MAX: until unmuted; 0: unmute). `app`
+    /// is its package name (`pkg` of a notification) or, when that is empty, its label.
+    fn mute_app(&self, app: &str, name: &str, seconds: u64) {
+        self.daemon.mutes.mute(app, &clamp(name, 256), seconds);
+        self.mutes_changed();
     }
 
     /// Current notifications on a phone, as a JSON array of `notif.posted` bodies (oldest first).

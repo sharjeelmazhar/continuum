@@ -1,11 +1,15 @@
 //! Notifications page: what is in the phone's notification shade, with dismiss, quick reply
-//! and the notification's own buttons.
+//! and the notification's own buttons; plus pausing them all, or muting single apps, on this
+//! computer (the daemon holds back their popups, the list here still shows them).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use gtk::gio;
 use serde::Deserialize;
 
 use crate::ctx::{self, Ctx};
@@ -13,6 +17,8 @@ use crate::ctx::{self, Ctx};
 #[derive(Debug, Clone, Deserialize)]
 struct Notification {
     key: String,
+    #[serde(default)]
+    pkg: String,
     #[serde(default)]
     app: String,
     #[serde(default)]
@@ -29,17 +35,52 @@ struct Notification {
     actions: Vec<String>,
 }
 
+/// "Until I turn them back on" (the daemon's `FOREVER`).
+const FOREVER: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct MutedApp {
+    #[serde(default)]
+    name: String,
+    until: u64,
+}
+
+/// The daemon's `Mutes` JSON.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Mutes {
+    #[serde(default)]
+    paused_until: u64,
+    #[serde(default)]
+    apps: BTreeMap<String, MutedApp>,
+}
+
+impl Mutes {
+    fn muted(&self, key: &str) -> Option<&MutedApp> {
+        let now = glib::real_time() as u64 / 1_000_000;
+        self.apps.get(key).filter(|m| m.until > now)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused_until > glib::real_time() as u64 / 1_000_000
+    }
+}
+
 pub struct Notifications {
     ctx: Rc<Ctx>,
-    pub widget: gtk::Stack,
+    pub widget: gtk::Box,
+    stack: gtk::Stack,
     list: gtk::Box,
+    /// Header button: pause all, and the muted apps.
+    pub quiet: gtk::MenuButton,
+    banner: adw::Banner,
+    mutes: RefCell<Mutes>,
     /// Number shown next to "Notifications" in the sidebar.
     pub badge: gtk::Label,
     pub clear: gtk::Button,
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
-    let widget = gtk::Stack::builder()
+    let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
         .build();
     let list = gtk::Box::builder()
@@ -51,7 +92,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
         .margin_end(18)
         .build();
     let clamp = adw::Clamp::builder().maximum_size(720).child(&list).build();
-    widget.add_named(
+    stack.add_named(
         &gtk::ScrolledWindow::builder()
             .child(&clamp)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -59,7 +100,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
             .build(),
         Some("list"),
     );
-    widget.add_named(
+    stack.add_named(
         &ctx::status_page(
             "preferences-system-notifications-symbolic",
             "No Notifications",
@@ -71,10 +112,25 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
         .label("Clear All")
         .visible(false)
         .build();
+    let banner = adw::Banner::builder().button_label("Resume").build();
+    banner.set_action_name(Some("quiet.pause"));
+    banner.set_action_target_value(Some(&0u64.to_variant()));
+    let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    widget.append(&banner);
+    widget.append(&stack);
+    let quiet = gtk::MenuButton::builder()
+        .icon_name("notifications-disabled-symbolic")
+        .tooltip_text("Pause or Mute Notifications")
+        .visible(false)
+        .build();
     let page = Rc::new(Notifications {
         ctx: ctx.clone(),
         widget,
+        stack,
         list,
+        quiet,
+        banner,
+        mutes: RefCell::new(Mutes::default()),
         badge: gtk::Label::builder()
             .css_classes(["badge"])
             .visible(false)
@@ -95,7 +151,179 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
             }
         });
     });
+    let actions = gio::SimpleActionGroup::new();
+    let pause = gio::SimpleAction::new("pause", Some(glib::VariantTy::UINT64));
+    {
+        let weak = Rc::downgrade(&page);
+        pause.connect_activate(move |_, v| {
+            let (Some(page), Some(secs)) = (weak.upgrade(), v.and_then(|v| v.get::<u64>())) else {
+                return;
+            };
+            glib::spawn_future_local(async move {
+                let Some(p) = page.ctx.proxy() else { return };
+                match p.pause_notifications(secs).await {
+                    Ok(()) if secs == 0 => page.ctx.toast("Phone notifications resumed"),
+                    Ok(()) => page.ctx.toast(&format!(
+                        "Phone notifications paused {}",
+                        until_text(until(secs))
+                    )),
+                    Err(e) => page.ctx.toast(&ctx::dbus_error(e).text()),
+                }
+            });
+        });
+    }
+    actions.add_action(&pause);
+    // (app key, app label, seconds; 0 unmutes)
+    let mute = gio::SimpleAction::new("mute", Some(glib::VariantTy::new("(sst)").unwrap()));
+    {
+        let weak = Rc::downgrade(&page);
+        mute.connect_activate(move |_, v| {
+            let (Some(page), Some((key, name, secs))) = (
+                weak.upgrade(),
+                v.and_then(|v| v.get::<(String, String, u64)>()),
+            ) else {
+                return;
+            };
+            glib::spawn_future_local(async move {
+                let Some(p) = page.ctx.proxy() else { return };
+                match p.mute_app(&key, &name, secs).await {
+                    Ok(()) if secs == 0 => page.ctx.toast(&format!("{name} unmuted")),
+                    Ok(()) => page
+                        .ctx
+                        .toast(&format!("{name} muted {}", until_text(until(secs)))),
+                    Err(e) => page.ctx.toast(&ctx::dbus_error(e).text()),
+                }
+            });
+        });
+    }
+    actions.add_action(&mute);
+    // The header button lives outside this page's widget: both get the actions.
+    page.widget.insert_action_group("quiet", Some(&actions));
+    page.quiet.insert_action_group("quiet", Some(&actions));
     page
+}
+
+/// Unix seconds `secs` from now (`FOREVER` stays).
+fn until(secs: u64) -> u64 {
+    if secs == FOREVER {
+        FOREVER
+    } else {
+        (glib::real_time() as u64 / 1_000_000).saturating_add(secs)
+    }
+}
+
+/// Seconds until the next 8 am.
+fn to_morning() -> u64 {
+    let Ok(now) = glib::DateTime::now_local() else {
+        return 12 * 3600;
+    };
+    let today = glib::DateTime::new(
+        &now.timezone(),
+        now.year(),
+        now.month(),
+        now.day_of_month(),
+        8,
+        0,
+        0.0,
+    );
+    let Ok(mut at) = today else {
+        return 12 * 3600;
+    };
+    if at.to_unix() <= now.to_unix()
+        && let Ok(next) = at.add_days(1)
+    {
+        at = next;
+    }
+    (at.to_unix() - now.to_unix()).max(60) as u64
+}
+
+/// "until 4:30 PM", "until Tuesday 8:00 AM" or "until you turn them back on".
+fn until_text(until: u64) -> String {
+    if until == FOREVER {
+        return "until you turn them back on".into();
+    }
+    let (Ok(t), Ok(now)) = (
+        glib::DateTime::from_unix_local(until.min(i64::MAX as u64) as i64),
+        glib::DateTime::now_local(),
+    ) else {
+        return String::new();
+    };
+    let fmt = if t.ymd() == now.ymd() {
+        "until %-l:%M %p"
+    } else {
+        "until %A %-l:%M %p"
+    };
+    t.format(fmt).map(|s| s.to_string()).unwrap_or_default()
+}
+
+/// The menu of the header button.
+fn quiet_menu(m: &Mutes) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let pause = gio::Menu::new();
+    let item = |label: &str, secs: u64| {
+        let i = gio::MenuItem::new(Some(label), None);
+        i.set_action_and_target_value(Some("quiet.pause"), Some(&secs.to_variant()));
+        i
+    };
+    if m.paused() {
+        pause.append_item(&item("Resume Now", 0));
+    }
+    pause.append_item(&item("For 10 Minutes", 600));
+    pause.append_item(&item("For 1 Hour", 3600));
+    pause.append_item(&item("Until 8 AM", to_morning()));
+    pause.append_item(&item("Until I Turn Them Back On", FOREVER));
+    let title = if m.paused() {
+        format!("Paused {}", until_text(m.paused_until))
+    } else {
+        "Pause Phone Notifications".into()
+    };
+    menu.append_section(Some(&title), &pause);
+    let now = glib::real_time() as u64 / 1_000_000;
+    let muted = gio::Menu::new();
+    for (key, app) in m.apps.iter().filter(|(_, a)| a.until > now) {
+        let label = if app.until == FOREVER {
+            format!("Unmute {}", app.name)
+        } else {
+            format!("Unmute {} (muted {})", app.name, until_text(app.until))
+        };
+        let i = gio::MenuItem::new(Some(&label), None);
+        i.set_action_and_target_value(
+            Some("quiet.mute"),
+            Some(&(key.as_str(), app.name.as_str(), 0u64).to_variant()),
+        );
+        muted.append_item(&i);
+    }
+    if muted.n_items() > 0 {
+        menu.append_section(Some("Muted Apps"), &muted);
+    }
+    menu
+}
+
+/// The menu of one notification (its ⋮ button and right-click).
+fn card_menu(m: &Mutes, key: &str, name: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let item = |label: &str, secs: u64| {
+        let i = gio::MenuItem::new(Some(label), None);
+        i.set_action_and_target_value(Some("quiet.mute"), Some(&(key, name, secs).to_variant()));
+        i
+    };
+    if let Some(app) = m.muted(key) {
+        let section = gio::Menu::new();
+        section.append_item(&item(&format!("Unmute {name}"), 0));
+        let title = if app.until == FOREVER {
+            format!("{name} is muted")
+        } else {
+            format!("{name} is muted {}", until_text(app.until))
+        };
+        menu.append_section(Some(&title), &section);
+    } else {
+        let section = gio::Menu::new();
+        section.append_item(&item("For 1 Hour", 3600));
+        section.append_item(&item("Until 8 AM", to_morning()));
+        section.append_item(&item("Always", FOREVER));
+        menu.append_section(Some(&format!("Mute {name} on This Computer")), &section);
+    }
+    menu
 }
 
 async fn keys(page: &Notifications) -> Vec<String> {
@@ -128,6 +356,7 @@ pub fn reload(page: &Rc<Notifications>) {
     glib::spawn_future_local(async move {
         let mut all = load(&page).await;
         all.sort_by_key(|n| std::cmp::Reverse(n.time));
+        load_mutes(&page).await;
         ctx::clear_box(&page.list);
         for n in &all {
             page.list.append(&card(&page, n));
@@ -141,9 +370,35 @@ pub fn reload(page: &Rc<Notifications>) {
             .and_then(|s| s.visible_child_name());
         page.clear
             .set_visible(!all.is_empty() && showing.as_deref() == Some("notifications"));
-        page.widget
+        page.stack
             .set_visible_child_name(if all.is_empty() { "empty" } else { "list" });
     });
+}
+
+/// Fetches the paused/muted state and updates the header menu and banner.
+async fn load_mutes(page: &Notifications) {
+    let m: Mutes = match page.ctx.proxy() {
+        Some(p) => p
+            .mutes()
+            .await
+            .ok()
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
+        None => Mutes::default(),
+    };
+    page.quiet.set_menu_model(Some(&quiet_menu(&m)));
+    let paused = m.paused();
+    page.banner.set_title(&format!(
+        "Phone notifications won't pop up {}",
+        until_text(m.paused_until)
+    ));
+    page.banner.set_revealed(paused);
+    page.quiet.set_icon_name(if paused || !m.apps.is_empty() {
+        "notifications-disabled-symbolic"
+    } else {
+        "preferences-system-notifications-symbolic"
+    });
+    *page.mutes.borrow_mut() = m;
 }
 
 fn app_icon(n: &Notification) -> gtk::Widget {
@@ -162,8 +417,17 @@ fn app_icon(n: &Notification) -> gtk::Widget {
 }
 
 fn card(page: &Rc<Notifications>, n: &Notification) -> gtk::Widget {
+    let mute_key = if n.pkg.is_empty() { &n.app } else { &n.pkg };
+    let name = if n.app.is_empty() { &n.title } else { &n.app };
+    let muted = page.mutes.borrow().muted(mute_key).is_some();
+    let menu = card_menu(&page.mutes.borrow(), mute_key, name);
     let app = gtk::Label::builder()
-        .label(format!("{} · {}", n.app, ctx::short_time(n.time)))
+        .label(format!(
+            "{} · {}{}",
+            n.app,
+            ctx::short_time(n.time),
+            if muted { " · Muted" } else { "" }
+        ))
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -176,8 +440,16 @@ fn card(page: &Rc<Notifications>, n: &Notification) -> gtk::Widget {
         .css_classes(["flat", "circular"])
         .build();
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let more = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text(format!("Mute {name}…"))
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .menu_model(&menu)
+        .build();
     top.append(&app_icon(n));
     top.append(&app);
+    top.append(&more);
     top.append(&dismiss);
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -281,5 +553,26 @@ fn card(page: &Rc<Notifications>, n: &Notification) -> gtk::Widget {
         .build();
     frame.append(&content);
     content.set_hexpand(true);
+    // Right-click (or long press) opens the same menu where the pointer is.
+    let popup = gtk::PopoverMenu::from_model(Some(&menu));
+    popup.set_has_arrow(false);
+    popup.set_parent(&frame);
+    let show = {
+        let popup = popup.clone();
+        move |x: f64, y: f64| {
+            popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popup.popup();
+        }
+    };
+    let right = gtk::GestureClick::builder().button(3).build();
+    {
+        let show = show.clone();
+        right.connect_pressed(move |_, _, x, y| show(x, y));
+    }
+    frame.add_controller(right);
+    let long = gtk::GestureLongPress::builder().touch_only(true).build();
+    long.connect_pressed(move |_, x, y| show(x, y));
+    frame.add_controller(long);
+    frame.connect_destroy(move |_| popup.unparent());
     frame.upcast()
 }

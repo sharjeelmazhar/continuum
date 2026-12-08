@@ -1,5 +1,6 @@
 // Continuum Quick Settings tile: the phone's name and battery, and one-click Ring, Messages,
-// Photos, Notifications, Phone Storage and Send Files. Everything goes through the Continuum
+// Photos, Notifications, Phone Storage and Send Files, and a switch that pauses phone
+// notifications on this computer. Everything goes through the Continuum
 // daemon (D-Bus) and the Continuum app's actions; this extension holds no state of its own.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -29,6 +30,8 @@ const DaemonIface = `
     <method name="Command">
       <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
     </method>
+    <method name="Mutes"><arg type="s" direction="out"/></method>
+    <method name="PauseNotifications"><arg type="t" direction="in"/></method>
     <signal name="DevicesChanged"/>
   </interface>
 </node>`;
@@ -92,6 +95,16 @@ class PhoneToggle extends QuickMenuToggle {
             this.menu.addMenuItem(item);
             return [item, cap];
         });
+        this._pause = new PopupMenu.PopupSwitchMenuItem('Pause Phone Notifications', false);
+        this._pause.connect('toggled', (_, on) => {
+            // Very long = until turned back on (the daemon reads it so).
+            this._ext.daemon?.PauseNotificationsRemote(on ? Number.MAX_SAFE_INTEGER : 0, () => {});
+        });
+        this.menu.addMenuItem(this._pause);
+        this.menu.connect('open-state-changed', (_, open) => {
+            if (open)
+                this._readPause();
+        });
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const open = new PopupMenu.PopupImageMenuItem('Open Continuum', APP_ICON());
         open.connect('activate', () => this._openPage(null));
@@ -134,10 +147,23 @@ class PhoneToggle extends QuickMenuToggle {
         const has = cap => offline || !cap || caps.includes(cap);
         this._ring.visible = has('find') && this._device !== null;
         this._ring.setSensitive(!offline);
+        this._pause.visible = this._device !== null && has('notif');
         for (const [item, cap] of this._items) {
             item.visible = this._device !== null && has(cap);
             item.setSensitive(!offline || cap === '');
         }
+    }
+
+    /** Sets the pause switch from the daemon (a pause may have ended or been set in the app). */
+    _readPause() {
+        this._ext.daemon?.MutesRemote(([json], error) => {
+            if (error)
+                return;
+            try {
+                const paused = JSON.parse(json).paused_until ?? 0;
+                this._pause.setToggleState(paused > Date.now() / 1000);
+            } catch {}
+        });
     }
 
     _lastDevice() {

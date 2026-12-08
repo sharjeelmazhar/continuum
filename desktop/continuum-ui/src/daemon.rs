@@ -30,6 +30,9 @@ pub trait Daemon {
     fn start_mirror(&self, id: &str, max: u32) -> zbus::Result<zbus::OwnedFd>;
     fn stop_mirror(&self, id: &str) -> zbus::Result<()>;
     fn battery_details(&self, id: &str) -> zbus::Result<(u16, bool, i32)>;
+    fn mutes(&self) -> zbus::Result<String>;
+    fn pause_notifications(&self, seconds: u64) -> zbus::Result<()>;
+    fn mute_app(&self, app: &str, name: &str, seconds: u64) -> zbus::Result<()>;
     #[zbus(property)]
     fn name(&self) -> zbus::Result<String>;
     #[zbus(signal)]
