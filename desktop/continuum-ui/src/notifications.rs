@@ -37,6 +37,12 @@ struct Notification {
 
 /// "Until I turn them back on" (the daemon's `FOREVER`).
 const FOREVER: u64 = u64::MAX;
+/// Menu value for "Until 8 AM", turned into seconds when chosen (menus can be old).
+const MORNING: u64 = u64::MAX - 1;
+
+fn seconds(v: u64) -> u64 {
+    if v == MORNING { to_morning() } else { v }
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct MutedApp {
@@ -74,6 +80,8 @@ pub struct Notifications {
     pub quiet: gtk::MenuButton,
     banner: adw::Banner,
     mutes: RefCell<Mutes>,
+    /// Reloads when the next pause or mute runs out.
+    expiry: RefCell<Option<glib::SourceId>>,
     /// Number shown next to "Notifications" in the sidebar.
     pub badge: gtk::Label,
     pub clear: gtk::Button,
@@ -131,6 +139,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
         quiet,
         banner,
         mutes: RefCell::new(Mutes::default()),
+        expiry: RefCell::new(None),
         badge: gtk::Label::builder()
             .css_classes(["badge"])
             .visible(false)
@@ -159,6 +168,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
             let (Some(page), Some(secs)) = (weak.upgrade(), v.and_then(|v| v.get::<u64>())) else {
                 return;
             };
+            let secs = seconds(secs);
             glib::spawn_future_local(async move {
                 let Some(p) = page.ctx.proxy() else { return };
                 match p.pause_notifications(secs).await {
@@ -184,6 +194,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Notifications> {
             ) else {
                 return;
             };
+            let secs = seconds(secs);
             glib::spawn_future_local(async move {
                 let Some(p) = page.ctx.proxy() else { return };
                 match p.mute_app(&key, &name, secs).await {
@@ -270,7 +281,7 @@ fn quiet_menu(m: &Mutes) -> gio::Menu {
     }
     pause.append_item(&item("For 10 Minutes", 600));
     pause.append_item(&item("For 1 Hour", 3600));
-    pause.append_item(&item("Until 8 AM", to_morning()));
+    pause.append_item(&item("Until 8 AM", MORNING));
     pause.append_item(&item("Until I Turn Them Back On", FOREVER));
     let title = if m.paused() {
         format!("Paused {}", until_text(m.paused_until))
@@ -319,7 +330,7 @@ fn card_menu(m: &Mutes, key: &str, name: &str) -> gio::Menu {
     } else {
         let section = gio::Menu::new();
         section.append_item(&item("For 1 Hour", 3600));
-        section.append_item(&item("Until 8 AM", to_morning()));
+        section.append_item(&item("Until 8 AM", MORNING));
         section.append_item(&item("Always", FOREVER));
         menu.append_section(Some(&format!("Mute {name} on This Computer")), &section);
     }
@@ -376,7 +387,7 @@ pub fn reload(page: &Rc<Notifications>) {
 }
 
 /// Fetches the paused/muted state and updates the header menu and banner.
-async fn load_mutes(page: &Notifications) {
+async fn load_mutes(page: &Rc<Notifications>) {
     let m: Mutes = match page.ctx.proxy() {
         Some(p) => p
             .mutes()
@@ -398,7 +409,27 @@ async fn load_mutes(page: &Notifications) {
     } else {
         "preferences-system-notifications-symbolic"
     });
+    // Run-out pauses and mutes: refresh the banner, bell and labels right then.
+    let now = glib::real_time() as u64 / 1_000_000;
+    let next = std::iter::once(m.paused_until)
+        .chain(m.apps.values().map(|a| a.until))
+        .filter(|&t| t > now && t != FOREVER)
+        .min();
     *page.mutes.borrow_mut() = m;
+    if let Some(old) = page.expiry.borrow_mut().take() {
+        old.remove();
+    }
+    if let Some(t) = next {
+        let wait = std::time::Duration::from_secs((t - now).min(86_400) + 1);
+        let weak = Rc::downgrade(page);
+        let id = glib::timeout_add_local_once(wait, move || {
+            if let Some(page) = weak.upgrade() {
+                page.expiry.borrow_mut().take();
+                reload(&page);
+            }
+        });
+        *page.expiry.borrow_mut() = Some(id);
+    }
 }
 
 fn app_icon(n: &Notification) -> gtk::Widget {

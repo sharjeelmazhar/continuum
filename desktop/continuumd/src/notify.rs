@@ -414,7 +414,6 @@ impl Notifier {
         let hints = HashMap::from([
             ("desktop-entry", Value::from(APP_ID)),
             ("transient", Value::from(true)),
-            ("urgency", Value::from(0u8)),
         ]);
         let shown = self
             .proxy
