@@ -196,3 +196,17 @@ window.mirror-window.background {
   padding: 8px 12px;
   font-size: 0.9em;
 }
+
+/* Dragging photos out of the gallery. */
+.drag-icon {
+  margin: 8px;
+}
+
+.drag-thumb {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.drag-count {
+  margin: -6px -6px 0 0;
+  min-height: 20px;
+}

@@ -616,6 +616,10 @@ fn add_drop_target(ui: &Rc<Ui>) {
         gtk::gdk::DragAction::COPY,
     );
     ui.stack.add_controller(target.clone());
+    // Photos dragged out of the gallery are the phone's own: not something to send back.
+    target.connect_accept(|t, drop| {
+        drop.drag().is_none() && drop.formats().contains_type(t.types()[0])
+    });
     let ui = ui.clone();
     target.connect_drop(move |_, value, _, _| {
         let (Ok(list), Some(d)) = (value.get::<gtk::gdk::FileList>(), ui.ctx.device()) else {

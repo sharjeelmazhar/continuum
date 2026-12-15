@@ -5,6 +5,7 @@ mod autotext;
 mod battery;
 mod ctx;
 mod daemon;
+mod dragfiles;
 mod messages;
 mod mirror;
 mod models;

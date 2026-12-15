@@ -12,6 +12,7 @@ use gtk::gdk;
 use serde::Deserialize;
 
 use crate::ctx::{self, Ctx, ReqError};
+use crate::dragfiles;
 
 const PAGE: usize = 120;
 /// Big enough to stay sharp on HiDPI screens once cropped to a square tile.
@@ -62,6 +63,10 @@ pub struct Photos {
     selection: gtk::MultiSelection,
     /// Where a Shift-click range starts.
     anchor: Cell<u32>,
+    /// The press under way turned into a drag, so its release isn't a click.
+    dragged: Cell<bool>,
+    /// Shown under the pointer by the drag about to begin.
+    drag_icon: RefCell<Option<gtk::Widget>>,
     /// Bumped on every reload so answers for an old list are dropped.
     generation: Cell<u64>,
     loading_more: Cell<bool>,
@@ -93,6 +98,8 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         store: store.clone(),
         selection: gtk::MultiSelection::new(Some(store.clone())),
         anchor: Cell::new(0),
+        dragged: Cell::new(false),
+        drag_icon: RefCell::default(),
         generation: Cell::new(0),
         loading_more: Cell::new(false),
         refreshing: Cell::new(false),
@@ -187,7 +194,8 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         .build();
     {
         // Clicks are ours, not the grid's: plain click opens, Ctrl/Shift-click select,
-        // right-click offers Copy for everything selected.
+        // right-click offers Copy for everything selected. Left clicks act on release, so a
+        // press that becomes a drag (same gesture group) doesn't also open the photo.
         let click = gtk::GestureClick::builder()
             .button(0)
             .propagation_phase(gtk::PropagationPhase::Capture)
@@ -202,17 +210,45 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
             };
             g.set_state(gtk::EventSequenceState::Claimed);
             grid.grab_focus();
-            on_click(
-                &page,
-                &grid,
-                pos,
-                g.current_button(),
-                g.current_event_state(),
-                x,
-                y,
-            );
+            page.dragged.set(false);
+            if g.current_button() == 3 {
+                on_click(&page, &grid, pos, 3, g.current_event_state(), x, y);
+            }
         });
-        grid.add_controller(click);
+        let weak = Rc::downgrade(&page);
+        click.connect_released(move |g, n, x, y| {
+            let (Some(page), Some(grid)) = (weak.upgrade(), g.widget()) else {
+                return;
+            };
+            if n != 1 || g.current_button() != 1 || page.dragged.get() {
+                return;
+            }
+            if let Some(pos) = tile_at(&grid, x, y) {
+                on_click(&page, &grid, pos, 1, g.current_event_state(), x, y);
+            }
+        });
+        // Drag tiles out to Files, chat apps or the desktop.
+        let drag = gtk::DragSource::builder()
+            .actions(gdk::DragAction::COPY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(&page);
+        drag.connect_prepare(move |d, x, y| {
+            let page = weak.upgrade()?;
+            let grid = d.widget()?;
+            let pos = tile_at(&grid, x, y)?;
+            page.dragged.set(true);
+            Some(drag_provider(&page, pos).upcast())
+        });
+        let weak = Rc::downgrade(&page);
+        drag.connect_drag_begin(move |_, d| {
+            if let Some(icon) = weak.upgrade().and_then(|p| p.drag_icon.take()) {
+                gtk::DragIcon::for_drag(d).set_child(Some(&icon));
+            }
+        });
+        grid.add_controller(drag.clone());
+        grid.add_controller(click.clone());
+        drag.group_with(&click);
     }
     {
         // Esc clears the selection; Ctrl+C copies it.
@@ -702,7 +738,11 @@ fn open_viewer(page: &Rc<Photos>, photo: Photo) {
                             let paths = clean_names(
                                 std::slice::from_ref(&video),
                                 std::slice::from_ref(&path),
-                            );
+                                "clip",
+                            )
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect::<Vec<String>>();
                             let ctx = ctx.clone();
                             glib::spawn_future_local(async move {
                                 let Some(p) = ctx.proxy() else { return };
@@ -891,6 +931,83 @@ fn context_menu(page: &Rc<Photos>, at: &gtk::Widget, x: f64, y: f64) {
     popover.popup();
 }
 
+/// What a drag from tile `pos` carries: the selection if the tile is part of it, else just
+/// that tile. Downloads start now, so the files are usually ready by the time of the drop.
+fn drag_provider(page: &Rc<Photos>, pos: u32) -> dragfiles::LazyFiles {
+    let items = if page.selection.is_selected(pos) {
+        selected(page)
+    } else {
+        page.store
+            .item(pos)
+            .and_downcast::<glib::BoxedAnyObject>()
+            .map(|o| vec![o.borrow::<Photo>().clone()])
+            .unwrap_or_default()
+    };
+    let icon = drag_icon(page, &items);
+    let ctx = page.ctx.clone();
+    let n = items.len();
+    let files = dragfiles::start({
+        let ctx = ctx.clone();
+        async move {
+            let mut paths = Vec::new();
+            for p in &items {
+                match ctx.fetch_photo(p.id).await {
+                    Ok(path) => paths.push(path),
+                    Err(e) => return Err(format!("Couldn't get {}: {}", p.name, e.text())),
+                }
+            }
+            Ok(clean_names(&items, &paths, "drag"))
+        }
+    });
+    page.drag_icon.replace(Some(icon));
+    dragfiles::LazyFiles::new(files, move |files| {
+        // Dropped before the phone finished sending: say so until it has.
+        let busy = ctx.busy_toast(&if n == 1 {
+            "Getting it from the phone…".to_owned()
+        } else {
+            format!("Getting {n} items from the phone…")
+        });
+        let ctx = ctx.clone();
+        glib::spawn_future_local(async move {
+            let r = files.await;
+            busy.dismiss();
+            if let Err(e) = r {
+                ctx.toast(&e);
+            }
+        });
+    })
+}
+
+/// The picture under the pointer while dragging: the first item's thumbnail, with a count
+/// when there are more.
+fn drag_icon(page: &Photos, items: &[Photo]) -> gtk::Widget {
+    let picture = gtk::Picture::builder()
+        .content_fit(gtk::ContentFit::Cover)
+        .width_request(96)
+        .height_request(96)
+        .css_classes(["thumb", "drag-thumb"])
+        .build();
+    if let Some(t) = items
+        .first()
+        .and_then(|p| page.textures.borrow().get(&p.id).cloned())
+    {
+        picture.set_paintable(Some(&t));
+    }
+    let overlay = gtk::Overlay::builder().child(&picture).build();
+    overlay.add_css_class("drag-icon");
+    if items.len() > 1 {
+        overlay.add_overlay(
+            &gtk::Label::builder()
+                .label(items.len().to_string())
+                .halign(gtk::Align::End)
+                .valign(gtk::Align::Start)
+                .css_classes(["badge", "drag-count"])
+                .build(),
+        );
+    }
+    overlay.upcast()
+}
+
 /// Downloads the selected items (cached ones are instant) and puts them on the clipboard,
 /// ready to paste in Files, chat apps or editors.
 fn copy_selected(page: &Rc<Photos>) {
@@ -921,7 +1038,10 @@ fn copy_selected(page: &Rc<Photos>) {
             }
         }
         let Some(proxy) = ctx.proxy() else { return };
-        let paths = clean_names(&items, &paths);
+        let paths: Vec<String> = clean_names(&items, &paths, "clip")
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         match proxy.copy_files(&refs).await {
             Ok(()) => ctx.toast(&if n == 1 {
@@ -934,13 +1054,27 @@ fn copy_selected(page: &Rc<Photos>) {
     });
 }
 
-/// Cached downloads carry an id prefix; paste them under the phone's own names instead, via
-/// hard links (or copies) in a fresh folder. Older folders are cleared out.
-fn clean_names(items: &[Photo], cached: &[std::path::PathBuf]) -> Vec<String> {
-    let root = ctx::cache_dir("clip", "");
+/// Cached downloads carry an id prefix; paste or drop them under the phone's own names
+/// instead, via hard links (or copies) in a fresh folder under `kind`. Earlier clipboard
+/// folders are cleared out; drag folders stay a day, as a chat app may read a dropped file
+/// only when the message is sent.
+fn clean_names(
+    items: &[Photo],
+    cached: &[std::path::PathBuf],
+    kind: &str,
+) -> Vec<std::path::PathBuf> {
+    let root = ctx::cache_dir(kind, "");
+    let keep = std::time::Duration::from_secs(if kind == "drag" { 86_400 } else { 0 });
     if let Ok(old) = std::fs::read_dir(&root) {
         for e in old.flatten() {
-            let _ = std::fs::remove_dir_all(e.path());
+            let age = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_none_or(|a| a >= keep) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
     }
     let dir = root.join(glib::monotonic_time().to_string());
@@ -957,11 +1091,7 @@ fn clean_names(items: &[Photo], cached: &[std::path::PathBuf]) -> Vec<String> {
         }
         let ok = std::fs::create_dir_all(&dir).is_ok()
             && (std::fs::hard_link(from, &to).is_ok() || std::fs::copy(from, &to).is_ok());
-        out.push(
-            if ok { to } else { from.clone() }
-                .to_string_lossy()
-                .into_owned(),
-        );
+        out.push(if ok { to } else { from.clone() });
     }
     out
 }
