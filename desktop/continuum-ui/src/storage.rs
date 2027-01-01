@@ -32,7 +32,8 @@ struct ListReply {
 
 pub struct Storage {
     ctx: Rc<Ctx>,
-    pub widget: adw::Clamp,
+    pub widget: gtk::Box,
+    /// "list", "loading" or "status", below the path bar.
     stack: gtk::Stack,
     list: gtk::ListBox,
     /// Path bar above the list: one button per folder level.
@@ -61,12 +62,23 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Storage> {
     let list_content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
+        .margin_top(12)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
         .build();
     list_content.append(&list);
     list_content.append(&note);
+    // The scroller is as wide as the page (the clamp is inside it), so the mouse wheel works
+    // beside the list too.
     stack.add_named(
         &gtk::ScrolledWindow::builder()
-            .child(&list_content)
+            .child(
+                &adw::Clamp::builder()
+                    .maximum_size(900)
+                    .child(&list_content)
+                    .build(),
+            )
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build(),
@@ -82,29 +94,24 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Storage> {
             .build(),
         Some("loading"),
     );
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
+    let path_bar = gtk::ScrolledWindow::builder()
+        .child(&crumbs)
+        .vscrollbar_policy(gtk::PolicyType::Never)
         .margin_top(18)
-        .margin_bottom(18)
         .margin_start(18)
         .margin_end(18)
         .build();
-    content.append(
-        &gtk::ScrolledWindow::builder()
-            .child(&crumbs)
-            .vscrollbar_policy(gtk::PolicyType::Never)
+    let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    widget.append(
+        &adw::Clamp::builder()
+            .maximum_size(900)
+            .child(&path_bar)
             .build(),
     );
-    content.append(&stack);
-    let clamp = adw::Clamp::builder()
-        .maximum_size(900)
-        .vexpand(true)
-        .child(&content)
-        .build();
+    widget.append(&stack);
     Rc::new(Storage {
         ctx: ctx.clone(),
-        widget: clamp,
+        widget,
         stack,
         list,
         crumbs,
