@@ -21,6 +21,10 @@ use zbus::{Connection, connection, interface};
 
 const PATH: &str = "/org/freedesktop/Notifications";
 
+/// Transfers are listed once per process, so every notifier shows them all: the tests here
+/// take turns, or one would see the other's progress notification.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Debug)]
 struct Note {
     summary: String,
@@ -200,6 +204,7 @@ fn speed(body: &str) -> Option<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cleared_progress_comes_back_once_with_real_speed() {
+    let _turn = ONE_AT_A_TIME.lock().await;
     let Some(bus) = private_bus() else {
         eprintln!("dbus-daemon not installed: skipped");
         return;
@@ -378,6 +383,7 @@ async fn cleared_progress_comes_back_once_with_real_speed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_and_muted_apps_do_not_pop_up() {
     use continuum_proto::message::PhoneNotification;
+    let _turn = ONE_AT_A_TIME.lock().await;
     let Some(bus) = private_bus() else {
         eprintln!("dbus-daemon not installed: skipped");
         return;
