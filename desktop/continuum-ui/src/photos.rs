@@ -166,7 +166,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
                 .last_child()
                 .and_downcast::<gtk::Label>()
                 .expect("badge");
-            badge.set_visible(photo.dur > 0 || photo.mime.starts_with("video/"));
+            badge.set_visible(is_video(&photo));
             badge.set_label(&format!("▶ {}", duration(photo.dur)));
             picture.set_tooltip_text(Some(&photo.name));
             // Lets a click on the grid find which item it hit.
@@ -276,17 +276,10 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
     }
     {
         let page = Rc::downgrade(&page);
-        grid.connect_activate(move |grid, pos| {
-            let (Some(page), Some(obj)) = (
-                page.upgrade(),
-                grid.model()
-                    .and_then(|m| m.item(pos))
-                    .and_downcast::<glib::BoxedAnyObject>(),
-            ) else {
-                return;
-            };
-            let photo = obj.borrow::<Photo>().clone();
-            open_viewer(&page, photo);
+        grid.connect_activate(move |_, pos| {
+            if let Some(page) = page.upgrade() {
+                open_viewer(&page, pos);
+            }
         });
     }
     let scroller = gtk::ScrolledWindow::builder()
@@ -336,22 +329,32 @@ impl Photos {
     fn bind(self: &Rc<Self>, id: i64, picture: &gtk::Picture) {
         picture.set_content_fit(self.content_fit());
         self.bound.borrow_mut().insert(id, picture.downgrade());
-        if let Some(t) = self.textures.borrow().get(&id) {
-            picture.set_paintable(Some(t));
-            return;
-        }
-        picture.set_paintable(gdk::Paintable::NONE);
-        // Thumbnails from an earlier visit load from disk, without asking the phone.
-        let path = ctx::cache_dir("thumbs-480", &self.device.borrow()).join(format!("{id}.jpg"));
-        if let Ok(t) = gdk::Texture::from_filename(&path) {
-            self.textures.borrow_mut().insert(id, t.clone());
-            picture.set_paintable(Some(&t));
-            return;
-        }
-        if self.requested.borrow_mut().insert(id) {
+        let thumb = self.thumb(id);
+        picture.set_paintable(thumb.as_ref());
+        if thumb.is_none() && self.requested.borrow_mut().insert(id) {
             self.queue.borrow_mut().push(id);
             fetch_thumbs(self);
         }
+    }
+
+    /// The thumbnail if it is here already: in memory, or on disk from an earlier visit.
+    fn thumb(&self, id: i64) -> Option<gdk::Texture> {
+        if let Some(t) = self.textures.borrow().get(&id) {
+            return Some(t.clone());
+        }
+        let path = ctx::cache_dir("thumbs-480", &self.device.borrow()).join(format!("{id}.jpg"));
+        let t = gdk::Texture::from_filename(&path).ok()?;
+        self.textures.borrow_mut().insert(id, t.clone());
+        Some(t)
+    }
+
+    fn photo_at(&self, pos: u32) -> Option<Photo> {
+        let obj = self
+            .store
+            .item(pos)
+            .and_downcast::<glib::BoxedAnyObject>()?;
+        let photo = obj.borrow::<Photo>().clone();
+        Some(photo)
     }
 
     fn show_thumb(&self, id: i64, jpeg: &[u8]) {
@@ -603,21 +606,56 @@ fn human_size(bytes: u64) -> String {
     glib::format_size(bytes).to_string()
 }
 
-/// A photo full size, with Copy, Save and Open; videos play right here (Open uses the video
-/// player).
-fn open_viewer(page: &Rc<Photos>, photo: Photo) {
-    let ctx = page.ctx.clone();
-    let video = photo.dur > 0 || photo.mime.starts_with("video/");
-    let header = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new(
-        &photo.name,
-        &format!(
-            "{} · {}",
-            ctx::long_time(photo.date),
-            human_size(photo.size)
-        ),
-    );
-    header.set_title_widget(Some(&title));
+/// How long the previous/next buttons stay after the mouse stops moving.
+const ARROWS_MS: u64 = 2000;
+/// Flicking through photos with a held arrow key only downloads the one it stops on.
+const SETTLE_MS: u64 = 200;
+/// Ask for more of the gallery when the viewer gets this close to the end of the list.
+const NEAR_END: u32 = 20;
+
+/// The full-size viewer. Left/Right (or the buttons that appear when the mouse moves) go
+/// through the gallery.
+struct Viewer {
+    page: Rc<Photos>,
+    dialog: adw::Dialog,
+    title: adw::WindowTitle,
+    /// "loading", "photo", and, made when needed, "status" and "player".
+    stack: gtk::Stack,
+    picture: gtk::Picture,
+    copy: gtk::Button,
+    open: gtk::Button,
+    prev: gtk::Button,
+    next: gtk::Button,
+    arrows: [gtk::Revealer; 2],
+    hide_arrows: RefCell<Option<glib::SourceId>>,
+    /// Where the mouse was last: GTK also reports "motion" when only the content changed.
+    mouse: Cell<Option<(f64, f64)>>,
+    photo: RefCell<Photo>,
+    pos: Cell<u32>,
+    /// Bumped for every photo shown, so a late download doesn't replace a newer photo.
+    turn: Cell<u64>,
+    /// The downloaded file (and, for photos, the picture) for Copy and Open.
+    file: RefCell<Option<(std::path::PathBuf, Option<gdk::Texture>)>>,
+    player: RefCell<Option<Rc<crate::player::Player>>>,
+}
+
+fn is_video(p: &Photo) -> bool {
+    p.dur > 0 || p.mime.starts_with("video/")
+}
+
+/// The position `by` steps from `pos` in a list of `len`, if there is one.
+fn step(pos: u32, by: i32, len: u32) -> Option<u32> {
+    pos.checked_add_signed(by).filter(|p| *p < len)
+}
+
+/// Opens the photo or video at a grid position full size, with Copy, Save and Open; videos
+/// play right here (Open uses the video player).
+fn open_viewer(page: &Rc<Photos>, pos: u32) {
+    let Some(photo) = page.photo_at(pos) else {
+        return;
+    };
+    let title = adw::WindowTitle::new("", "");
+    let header = adw::HeaderBar::builder().title_widget(&title).build();
     let stack = gtk::Stack::new();
     let spinner = gtk::Spinner::builder()
         .spinning(true)
@@ -633,16 +671,10 @@ fn open_viewer(page: &Rc<Photos>, photo: Photo) {
         .vexpand(true)
         .build();
     stack.add_named(&picture, Some("photo"));
-    // Show the thumbnail right away, sharpened when the full photo arrives.
-    if let Some(t) = page.textures.borrow().get(&photo.id) {
-        picture.set_paintable(Some(t));
-        stack.set_visible_child_name("photo");
-    }
 
     let copy = gtk::Button::builder()
         .icon_name("edit-copy-symbolic")
         .tooltip_text("Copy")
-        .sensitive(false)
         .build();
     let save = gtk::Button::builder()
         .icon_name("folder-download-symbolic")
@@ -650,16 +682,42 @@ fn open_viewer(page: &Rc<Photos>, photo: Photo) {
         .build();
     let open = gtk::Button::builder()
         .label("Open")
-        .sensitive(false)
         .css_classes(["suggested-action"])
         .build();
     header.pack_end(&open);
     header.pack_end(&save);
     header.pack_end(&copy);
 
+    // Focusable, so the arrow keys keep working when a focused video control goes away.
+    let overlay = gtk::Overlay::builder()
+        .child(&stack)
+        .focusable(true)
+        .build();
+    let arrow = |icon: &str, tip: &str, side: gtk::Align| {
+        // Not focusable: the keyboard has the arrow keys.
+        let b = gtk::Button::builder()
+            .icon_name(icon)
+            .tooltip_text(tip)
+            .focusable(false)
+            .css_classes(["osd", "circular", "viewer-arrow"])
+            .build();
+        let r = gtk::Revealer::builder()
+            .child(&b)
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .halign(side)
+            .valign(gtk::Align::Center)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        overlay.add_overlay(&r);
+        (b, r)
+    };
+    let (prev, prev_r) = arrow("go-previous-symbolic", "Previous", gtk::Align::Start);
+    let (next, next_r) = arrow("go-next-symbolic", "Next", gtk::Align::End);
+
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(&stack));
+    view.set_content(Some(&overlay));
     let dialog = adw::Dialog::builder()
         .content_width(900)
         .content_height(680)
@@ -667,137 +725,368 @@ fn open_viewer(page: &Rc<Photos>, photo: Photo) {
         .build();
     dialog.add_css_class("viewer");
 
-    let id = photo.id;
+    let v = Rc::new(Viewer {
+        page: page.clone(),
+        dialog: dialog.clone(),
+        title,
+        stack,
+        picture,
+        copy: copy.clone(),
+        open: open.clone(),
+        prev: prev.clone(),
+        next: next.clone(),
+        arrows: [prev_r, next_r],
+        hide_arrows: RefCell::default(),
+        mouse: Cell::new(None),
+        photo: RefCell::new(photo),
+        pos: Cell::new(pos),
+        turn: Cell::new(0),
+        file: RefCell::default(),
+        player: RefCell::default(),
+    });
+    for (button, by) in [(&prev, -1), (&next, 1)] {
+        let weak = Rc::downgrade(&v);
+        button.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.go(by);
+            }
+        });
+    }
     {
-        let ctx = ctx.clone();
-        let dialog = dialog.downgrade();
+        let weak = Rc::downgrade(&v);
+        copy.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.copy();
+            }
+        });
+        let weak = Rc::downgrade(&v);
+        open.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.launch();
+            }
+        });
+        let weak = Rc::downgrade(&v);
         save.connect_clicked(move |_| {
-            let ctx = ctx.clone();
-            let dialog = dialog.clone();
-            glib::spawn_future_local(async move {
-                let body = serde_json::json!({ "ids": [id] });
-                match ctx.request("photos.send", body).await {
-                    Ok(_) => {
-                        ctx.toast("Saving to Downloads/Continuum…");
-                        if let Some(d) = dialog.upgrade() {
-                            d.close();
-                        }
-                    }
-                    Err(e) => ctx.toast(&e.text()),
-                }
-            });
-        });
-    }
-    dialog.present(Some(&ctx.window));
-    if video {
-        let status = ctx::status_page(
-            "media-playback-start-symbolic",
-            "Getting the Video…",
-            &format!("{} from your phone.", human_size(photo.size)),
-        );
-        status.set_child(Some(
-            &gtk::Spinner::builder()
-                .spinning(true)
-                .width_request(32)
-                .height_request(32)
-                .build(),
-        ));
-        stack.add_named(&status, Some("video"));
-        stack.set_visible_child_name("video");
-        let weak = dialog.downgrade();
-        glib::spawn_future_local(async move {
-            let result = ctx.fetch_photo(id).await;
-            let Some(d) = weak.upgrade() else { return };
-            match result {
-                Ok(path) => {
-                    let launch = {
-                        let (ctx, path) = (ctx.clone(), path.clone());
-                        move || {
-                            let file = gtk::gio::File::for_path(&path);
-                            gtk::FileLauncher::new(Some(&file)).launch(
-                                Some(&ctx.window),
-                                gtk::gio::Cancellable::NONE,
-                                |_| {},
-                            );
-                        }
-                    };
-                    let Some(player) = crate::player::Player::new(std::path::Path::new(&path))
-                    else {
-                        // No GStreamer GTK sink on this computer: use the video player.
-                        d.close();
-                        launch();
-                        return;
-                    };
-                    stack.add_named(&player.widget, Some("player"));
-                    stack.set_visible_child_name("player");
-                    open.set_sensitive(true);
-                    copy.set_sensitive(true);
-                    {
-                        let (ctx, video) = (ctx.clone(), photo.clone());
-                        copy.connect_clicked(move |_| {
-                            let paths = clean_names(
-                                std::slice::from_ref(&video),
-                                std::slice::from_ref(&path),
-                                "clip",
-                            )
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect::<Vec<String>>();
-                            let ctx = ctx.clone();
-                            glib::spawn_future_local(async move {
-                                let Some(p) = ctx.proxy() else { return };
-                                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-                                match p.copy_files(&refs).await {
-                                    Ok(()) => ctx.toast("Video copied. Paste it anywhere"),
-                                    Err(e) => ctx.toast(&ctx::dbus_error(e).text()),
-                                }
-                            });
-                        });
-                    }
-                    open.connect_clicked(move |_| launch());
-                    // Stop playback when the viewer closes.
-                    let keep = RefCell::new(Some(player));
-                    d.connect_closed(move |_| {
-                        keep.take();
-                    });
-                }
-                Err(e) => {
-                    status.set_title("Couldn't Get the Video");
-                    status.set_description(Some(&e.text()));
-                    status.set_child(gtk::Widget::NONE);
-                }
+            if let Some(v) = weak.upgrade() {
+                v.save();
             }
         });
-        return;
     }
+    {
+        let keys = gtk::EventControllerKey::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(&v);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let by = match key {
+                gdk::Key::Left | gdk::Key::KP_Left => -1,
+                gdk::Key::Right | gdk::Key::KP_Right => 1,
+                _ => return glib::Propagation::Proceed,
+            };
+            let held = gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK;
+            let Some(v) = weak.upgrade().filter(|_| !mods.intersects(held)) else {
+                return glib::Propagation::Proceed;
+            };
+            // Tabbed to the video's time slider: there the arrows seek.
+            let on_slider = v
+                .dialog
+                .root()
+                .and_then(|r| r.focus())
+                .is_some_and(|f| f.is::<gtk::Scale>());
+            if on_slider {
+                return glib::Propagation::Proceed;
+            }
+            v.show_arrows(false);
+            v.go(by);
+            glib::Propagation::Stop
+        });
+        dialog.add_controller(keys);
 
-    glib::spawn_future_local(async move {
-        let path = match ctx.fetch_photo(id).await {
-            Ok(p) => p,
-            Err(e) => {
-                ctx.toast(&format!("Couldn't load the photo: {}", e.text()));
-                return;
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(&v);
+        motion.connect_motion(move |_, x, y| {
+            let Some(v) = weak.upgrade() else { return };
+            let moved = v
+                .mouse
+                .replace(Some((x, y)))
+                .is_some_and(|(px, py)| (px - x).abs() + (py - y).abs() >= 1.0);
+            if moved {
+                v.show_arrows(true);
             }
-        };
-        let Some(texture) = load_upright(&path) else {
-            ctx.toast("This photo's format can't be shown here");
+        });
+        let weak = Rc::downgrade(&v);
+        motion.connect_leave(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.show_arrows(false);
+            }
+        });
+        overlay.add_controller(motion);
+    }
+    {
+        // The dialog keeps the viewer alive; closing it also stops a playing video.
+        let keep = RefCell::new(Some(v.clone()));
+        dialog.connect_closed(move |_| {
+            if let Some(v) = keep.take() {
+                v.turn.set(v.turn.get() + 1);
+                v.player.take();
+                if let Some(t) = v.hide_arrows.take() {
+                    t.remove();
+                }
+            }
+        });
+    }
+    dialog.present(Some(&page.ctx.window));
+    overlay.grab_focus();
+    v.show(true);
+}
+
+impl Viewer {
+    /// Goes `by` photos forward or back from the one on screen.
+    fn go(self: &Rc<Self>, by: i32) {
+        let Some((pos, photo)) = self.neighbour(by) else {
             return;
         };
-        picture.set_paintable(Some(&texture));
-        stack.set_visible_child_name("photo");
-        copy.set_sensitive(true);
-        open.set_sensitive(true);
-        let ctx2 = ctx.clone();
-        copy.connect_clicked(move |_| {
-            ctx2.window.clipboard().set_texture(&texture);
-            ctx2.toast("Photo copied");
+        self.pos.set(pos);
+        self.photo.replace(photo);
+        if let Some(o) = self.stack.parent() {
+            o.grab_focus();
+        }
+        self.show(false);
+    }
+
+    fn neighbour(&self, by: i32) -> Option<(u32, Photo)> {
+        let (page, id) = (&self.page, self.photo.borrow().id);
+        // New photos may have moved this one since it was opened.
+        if page.photo_at(self.pos.get()).is_none_or(|p| p.id != id)
+            && let Some(pos) =
+                (0..page.store.n_items()).find(|i| page.photo_at(*i).is_some_and(|p| p.id == id))
+        {
+            self.pos.set(pos);
+        }
+        let pos = step(self.pos.get(), by, page.store.n_items())?;
+        Some((pos, page.photo_at(pos)?))
+    }
+
+    /// Shows or hides the previous/next buttons; shown, they go away once the mouse rests.
+    fn show_arrows(self: &Rc<Self>, on: bool) {
+        if let Some(t) = self.hide_arrows.take() {
+            t.remove();
+        }
+        if on {
+            self.update_arrows();
+            let weak = Rc::downgrade(self);
+            let wait = std::time::Duration::from_millis(ARROWS_MS);
+            let timer = glib::timeout_add_local(wait, move || {
+                let Some(v) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let hovered = [&v.prev, &v.next]
+                    .iter()
+                    .any(|b| b.state_flags().contains(gtk::StateFlags::PRELIGHT));
+                if hovered {
+                    return glib::ControlFlow::Continue;
+                }
+                v.hide_arrows.take();
+                v.arrows.iter().for_each(|r| r.set_reveal_child(false));
+                glib::ControlFlow::Break
+            });
+            self.hide_arrows.replace(Some(timer));
+        }
+        self.arrows.iter().for_each(|r| r.set_reveal_child(on));
+    }
+
+    /// No Previous on the first photo, no Next on the last.
+    fn update_arrows(&self) {
+        self.prev.set_visible(self.neighbour(-1).is_some());
+        self.next.set_visible(self.neighbour(1).is_some());
+    }
+
+    /// Puts the current photo on screen: its thumbnail at once, the real thing when it is here.
+    /// `clicked`: opened from the grid, not reached with the arrows.
+    fn show(self: &Rc<Self>, clicked: bool) {
+        let photo = self.photo.borrow().clone();
+        let turn = self.turn.get() + 1;
+        self.turn.set(turn);
+        self.file.take();
+        self.player.take();
+        self.copy.set_sensitive(false);
+        self.open.set_sensitive(false);
+        self.title.set_title(&photo.name);
+        self.title.set_subtitle(&format!(
+            "{} · {}",
+            ctx::long_time(photo.date),
+            human_size(photo.size)
+        ));
+        if self.pos.get() + NEAR_END >= self.page.store.n_items() {
+            load_more(&self.page);
+        }
+        self.update_arrows();
+
+        let video = is_video(&photo);
+        let thumb = self.page.thumb(photo.id);
+        self.picture.set_paintable(thumb.as_ref());
+        if video {
+            self.status(
+                "media-playback-start-symbolic",
+                "Getting the Video…",
+                &format!("{} from your phone.", human_size(photo.size)),
+                true,
+            );
+        } else {
+            self.stack
+                .set_visible_child_name(if thumb.is_some() { "photo" } else { "loading" });
+        }
+        if let Some(old) = self.stack.child_by_name("player") {
+            self.stack.remove(&old);
+        }
+
+        let weak = Rc::downgrade(self);
+        let ctx = self.page.ctx.clone();
+        glib::spawn_future_local(async move {
+            let current = || weak.upgrade().filter(|v| v.turn.get() == turn);
+            if !clicked {
+                glib::timeout_future(std::time::Duration::from_millis(SETTLE_MS)).await;
+                if current().is_none() {
+                    return;
+                }
+            }
+            let result = ctx.fetch_photo(photo.id).await;
+            let Some(v) = current() else { return };
+            match result {
+                Ok(path) if video => v.play(path, clicked),
+                Ok(path) => v.show_photo(path),
+                Err(e) if video => v.failed("Couldn't Get the Video", &e.text()),
+                Err(e) => v.failed("Couldn't Load the Photo", &e.text()),
+            }
         });
-        open.connect_clicked(move |_| {
-            let file = gtk::gio::File::for_path(&path);
-            let launcher = gtk::FileLauncher::new(Some(&file));
-            launcher.launch(Some(&ctx.window), gtk::gio::Cancellable::NONE, |_| {});
+    }
+
+    fn show_photo(&self, path: std::path::PathBuf) {
+        let Some(texture) = load_upright(&path) else {
+            self.failed(
+                "Couldn't Show the Photo",
+                "This photo's format can't be shown here",
+            );
+            return;
+        };
+        self.picture.set_paintable(Some(&texture));
+        self.stack.set_visible_child_name("photo");
+        self.ready(path, Some(texture));
+    }
+
+    fn play(&self, path: std::path::PathBuf, clicked: bool) {
+        let player = crate::player::Player::new(&path);
+        self.ready(path, None);
+        let Some(player) = player else {
+            // No GStreamer GTK sink on this computer: use the video player.
+            if clicked {
+                self.launch();
+                self.dialog.close();
+            } else {
+                self.status(
+                    "media-playback-start-symbolic",
+                    "Video Ready",
+                    "Click Open to play it in your video player.",
+                    false,
+                );
+            }
+            return;
+        };
+        self.stack.add_named(&player.widget, Some("player"));
+        self.stack.set_visible_child_name("player");
+        self.player.replace(Some(player));
+    }
+
+    fn ready(&self, path: std::path::PathBuf, texture: Option<gdk::Texture>) {
+        self.file.replace(Some((path, texture)));
+        self.copy.set_sensitive(true);
+        self.open.set_sensitive(true);
+    }
+
+    /// A photo that has its thumbnail on screen keeps it, and the reason shows as a toast.
+    fn failed(&self, title: &str, text: &str) {
+        if self.stack.visible_child_name().as_deref() == Some("photo") {
+            self.page.ctx.toast(&format!("{title}: {text}"));
+        } else {
+            let text = glib::markup_escape_text(text);
+            self.status("dialog-warning-symbolic", title, &text, false);
+        }
+    }
+
+    fn status(&self, icon: &str, title: &str, text: &str, busy: bool) {
+        let status = ctx::status_page(icon, title, text);
+        if busy {
+            status.set_child(Some(
+                &gtk::Spinner::builder()
+                    .spinning(true)
+                    .width_request(32)
+                    .height_request(32)
+                    .build(),
+            ));
+        }
+        if let Some(old) = self.stack.child_by_name("status") {
+            self.stack.remove(&old);
+        }
+        self.stack.add_named(&status, Some("status"));
+        self.stack.set_visible_child_name("status");
+    }
+
+    fn copy(&self) {
+        let Some((path, texture)) = self.file.borrow().clone() else {
+            return;
+        };
+        let ctx = self.page.ctx.clone();
+        if let Some(t) = texture {
+            ctx.window.clipboard().set_texture(&t);
+            ctx.toast("Photo copied");
+            return;
+        }
+        let paths: Vec<String> = clean_names(&[self.photo.borrow().clone()], &[path], "clip")
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        glib::spawn_future_local(async move {
+            let Some(p) = ctx.proxy() else { return };
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            match p.copy_files(&refs).await {
+                Ok(()) => ctx.toast("Video copied. Paste it anywhere"),
+                Err(e) => ctx.toast(&ctx::dbus_error(e).text()),
+            }
         });
-    });
+    }
+
+    /// Opens the file in the computer's own app for it.
+    fn launch(&self) {
+        let Some((path, _)) = self.file.borrow().clone() else {
+            return;
+        };
+        let file = gtk::gio::File::for_path(&path);
+        gtk::FileLauncher::new(Some(&file)).launch(
+            Some(&self.page.ctx.window),
+            gtk::gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
+    fn save(&self) {
+        let (ctx, id) = (self.page.ctx.clone(), self.photo.borrow().id);
+        let dialog = self.dialog.downgrade();
+        glib::spawn_future_local(async move {
+            let body = serde_json::json!({ "ids": [id] });
+            match ctx.request("photos.send", body).await {
+                Ok(_) => {
+                    ctx.toast("Saving to Downloads/Continuum…");
+                    if let Some(d) = dialog.upgrade() {
+                        d.close();
+                    }
+                }
+                Err(e) => ctx.toast(&e.text()),
+            }
+        });
+    }
 }
 
 /// The photos and videos currently selected, in grid order.
@@ -863,10 +1152,7 @@ fn on_click(
             page.anchor.set(pos);
         }
         1 => {
-            if let Some(obj) = page.store.item(pos).and_downcast::<glib::BoxedAnyObject>() {
-                let photo = obj.borrow::<Photo>().clone();
-                open_viewer(page, photo);
-            }
+            open_viewer(page, pos);
         }
         _ => {}
     }
@@ -1126,4 +1412,18 @@ fn scopeguard(f: impl FnOnce()) -> impl Drop {
         }
     }
     Guard(Some(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_steps_stay_inside_the_gallery() {
+        assert_eq!(step(0, 1, 3), Some(1));
+        assert_eq!(step(2, -1, 3), Some(1));
+        assert_eq!(step(0, -1, 3), None);
+        assert_eq!(step(2, 1, 3), None);
+        assert_eq!(step(5, -1, 0), None);
+    }
 }

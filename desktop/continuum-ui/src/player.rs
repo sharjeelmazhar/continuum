@@ -48,6 +48,8 @@ impl Player {
         let seek = gtk::Scale::builder()
             .orientation(gtk::Orientation::Horizontal)
             .hexpand(true)
+            // After a click on it, Left/Right still go to the next photo or video.
+            .focus_on_click(false)
             .adjustment(&gtk::Adjustment::new(0.0, 0.0, 1.0, 1.0, 5.0, 0.0))
             .build();
         let time = gtk::Label::builder()
