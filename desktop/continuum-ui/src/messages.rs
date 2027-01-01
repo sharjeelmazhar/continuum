@@ -28,6 +28,57 @@ struct Thread {
     /// Base64 JPEG of the contact's photo.
     #[serde(default)]
     photo: String,
+    /// The SIM of the latest message.
+    #[serde(default = "no_sim")]
+    sim: i64,
+}
+
+fn no_sim() -> i64 {
+    -1
+}
+
+/// A SIM in the phone.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct Sim {
+    id: i64,
+    /// 1 = the first slot.
+    slot: u32,
+    #[serde(default)]
+    name: String,
+    /// The phone's choice for texts.
+    #[serde(default)]
+    default: bool,
+}
+
+impl Sim {
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!("SIM {}", self.slot)
+        } else {
+            format!("SIM {} · {}", self.slot, self.name)
+        }
+    }
+}
+
+/// The SIM a text goes out from: the one picked for this conversation, else the one it used
+/// last, else the phone's default. `None` (the phone decides) when it has no choice to offer.
+fn sim_to_use(sims: &[Sim], picked: Option<i64>, last: Option<i64>) -> Option<i64> {
+    if sims.len() < 2 {
+        return None;
+    }
+    let there = |id: &i64| sims.iter().any(|s| s.id == *id);
+    picked
+        .filter(there)
+        .or(last.filter(there))
+        .or(sims.iter().find(|s| s.default).map(|s| s.id))
+        .or(Some(sims[0].id))
+}
+
+/// A SIM's name for messages and conversations; only worth showing with two or more.
+fn sim_label(sims: &[Sim], id: i64) -> Option<String> {
+    (sims.len() > 1)
+        .then(|| sims.iter().find(|s| s.id == id).map(Sim::label))
+        .flatten()
 }
 
 impl Thread {
@@ -50,6 +101,8 @@ struct Sms {
     out: bool,
     #[serde(default)]
     status: String,
+    #[serde(default = "no_sim")]
+    sim: i64,
 }
 
 /// Someone in the phone's contacts, for a new message.
@@ -68,6 +121,9 @@ struct ContactsReply {
 #[derive(Deserialize)]
 struct ThreadsReply {
     threads: Vec<Thread>,
+    /// From phones with Continuum 0.5.20 or newer.
+    #[serde(default)]
+    sims: Vec<Sim>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +151,11 @@ pub struct Messages {
     chat_stack: gtk::Stack,
     entry: gtk::Entry,
     send: gtk::Button,
+    /// Which SIM to send from; only there when the phone has more than one.
+    sim_pick: gtk::DropDown,
+    sims: RefCell<Vec<Sim>>,
+    /// Picked by the user for the open conversation.
+    picked_sim: Cell<Option<i64>>,
     generation: Cell<u64>,
     /// The next list to arrive is the first since a fresh start (it opens the newest thread).
     first_load: Cell<bool>,
@@ -186,6 +247,12 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Messages> {
         .margin_start(16)
         .margin_end(16)
         .build();
+    let sim_pick = gtk::DropDown::builder()
+        .tooltip_text("SIM to send from")
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    composer.append(&sim_pick);
     composer.append(&entry);
     composer.append(&send);
     let title_bar = gtk::CenterBox::builder()
@@ -245,6 +312,9 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Messages> {
         chat_stack,
         entry: entry.clone(),
         send: send.clone(),
+        sim_pick: sim_pick.clone(),
+        sims: RefCell::default(),
+        picked_sim: Cell::new(None),
         generation: Cell::new(0),
         first_load: Cell::new(false),
         rebuilding: Cell::new(false),
@@ -268,6 +338,18 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Messages> {
                 };
                 show_conversation(&page, open);
             }
+        });
+    }
+    {
+        let page = Rc::downgrade(&page);
+        sim_pick.connect_selected_notify(move |d| {
+            let Some(page) = page.upgrade() else { return };
+            if page.rebuilding.get() {
+                return;
+            }
+            let id = page.sims.borrow().get(d.selected() as usize).map(|s| s.id);
+            page.picked_sim.set(id);
+            page.entry.grab_focus();
         });
     }
     {
@@ -327,7 +409,9 @@ pub fn reload(page: &Rc<Messages>, from_scratch: bool) {
         match result {
             Ok(r) => {
                 let first_load = page.first_load.replace(false);
+                set_sims(&page, r.sims);
                 fill_threads(&page, r.threads, first_load);
+                show_sim(&page);
                 page.widget.set_visible_child_name("main");
                 let open = page.open.borrow().clone();
                 if let Some(open) = open {
@@ -344,6 +428,44 @@ pub fn reload(page: &Rc<Messages>, from_scratch: bool) {
             }
         }
     });
+}
+
+/// Takes the phone's SIMs and fills the picker with them.
+fn set_sims(page: &Messages, sims: Vec<Sim>) {
+    if *page.sims.borrow() == sims {
+        return;
+    }
+    let labels: Vec<String> = sims.iter().map(Sim::label).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let before = page.rebuilding.replace(true);
+    page.sim_pick
+        .set_model(Some(&gtk::StringList::new(&labels)));
+    page.rebuilding.set(before);
+    page.sim_pick.set_visible(sims.len() > 1);
+    *page.sims.borrow_mut() = sims;
+}
+
+/// The SIM the open conversation sends from.
+fn open_sim(page: &Messages) -> Option<i64> {
+    let thread = page.open.borrow().as_ref().and_then(|o| o.thread);
+    let last = page
+        .threads
+        .borrow()
+        .iter()
+        .find(|t| Some(t.thread) == thread)
+        .map(|t| t.sim);
+    sim_to_use(&page.sims.borrow(), page.picked_sim.get(), last)
+}
+
+/// Shows that SIM in the picker.
+fn show_sim(page: &Messages) {
+    let id = open_sim(page);
+    let i = page.sims.borrow().iter().position(|s| Some(s.id) == id);
+    if let Some(i) = i {
+        let before = page.rebuilding.replace(true);
+        page.sim_pick.set_selected(i as u32);
+        page.rebuilding.set(before);
+    }
 }
 
 /// Where the open conversation is in a fresh list: by thread id, else by number (a new
@@ -386,7 +508,8 @@ fn fill_threads(page: &Rc<Messages>, threads: Vec<Thread>, first_load: bool) {
     page.rebuilding.set(true);
     page.list.remove_all();
     for t in &threads {
-        page.list.append(&thread_row(t));
+        let sim = sim_label(&page.sims.borrow(), t.sim);
+        page.list.append(&thread_row(t, sim.as_deref()));
     }
     let open = page.open.borrow().clone();
     match after_reload(open.as_ref(), &threads) {
@@ -460,7 +583,7 @@ fn contact_photo(t: &Thread) -> Option<gtk::gdk::Texture> {
     gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&jpeg)).ok()
 }
 
-fn thread_row(t: &Thread) -> gtk::ListBoxRow {
+fn thread_row(t: &Thread, sim: Option<&str>) -> gtk::ListBoxRow {
     let avatar = adw::Avatar::new(40, Some(t.title()), !t.name.is_empty());
     if let Some(photo) = contact_photo(t) {
         avatar.set_custom_image(Some(&photo));
@@ -497,6 +620,16 @@ fn thread_row(t: &Thread) -> gtk::ListBoxRow {
     let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     bottom.append(&snippet);
     snippet.set_hexpand(true);
+    if let Some(sim) = sim {
+        // Just "SIM 1": the network's name is in the tooltip and the conversation.
+        bottom.append(
+            &gtk::Label::builder()
+                .label(sim.split(" · ").next().unwrap_or(sim))
+                .tooltip_text(sim)
+                .css_classes(["dim-label", "caption"])
+                .build(),
+        );
+    }
     if t.unread > 0 {
         bottom.append(
             &gtk::Label::builder()
@@ -531,6 +664,7 @@ fn show_conversation(page: &Rc<Messages>, open: Open) {
         .is_some_and(|o| o.thread == open.thread && o.address == open.address);
     if !same {
         page.entry.set_text("");
+        page.picked_sim.set(None);
     }
     page.chat_title.set_title(&open.title);
     page.chat_title.set_subtitle(if open.title == open.address {
@@ -541,7 +675,14 @@ fn show_conversation(page: &Rc<Messages>, open: Open) {
     page.chat_stack.set_visible_child_name("chat");
     ctx::clear_box(&page.bubbles);
     page.open.replace(Some(open.clone()));
-    page.entry.grab_focus();
+    show_sim(page);
+    // After the click that opened it, which gives the focus to the list.
+    let entry = page.entry.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(e) = entry.upgrade().filter(|e| e.is_mapped()) {
+            e.grab_focus();
+        }
+    });
     load_conversation(page, open, true);
 }
 
@@ -565,6 +706,8 @@ fn load_conversation(page: &Rc<Messages>, open: Open, scroll: bool) {
             Ok(r) => {
                 ctx::clear_box(&page.bubbles);
                 let mut last_date = 0;
+                let mut last_sim = None;
+                let sims = page.sims.borrow().clone();
                 for m in &r.messages {
                     // A time line when more than an hour passed since the previous message.
                     if m.date - last_date > 3_600_000 {
@@ -579,6 +722,14 @@ fn load_conversation(page: &Rc<Messages>, open: Open, scroll: bool) {
                     }
                     last_date = m.date;
                     page.bubbles.append(&bubble(m));
+                    // Which SIM, where it changes (and on the first message).
+                    let sim = sim_label(&sims, m.sim);
+                    if sim != last_sim
+                        && let Some(text) = &sim
+                    {
+                        page.bubbles.append(&sim_note(text, m.out));
+                    }
+                    last_sim = sim;
                 }
                 if scroll || at_bottom(&page.chat_scroll) {
                     scroll_to_end(&page.chat_scroll);
@@ -587,6 +738,20 @@ fn load_conversation(page: &Rc<Messages>, open: Open, scroll: bool) {
             Err(e) => page.ctx.toast(&e.text()),
         }
     });
+}
+
+/// The SIM a message came in on or went out from, under its bubble.
+fn sim_note(text: &str, out: bool) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .halign(if out {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        })
+        .css_classes(["dim-label", "caption"])
+        .margin_bottom(4)
+        .build()
 }
 
 fn bubble(m: &Sms) -> gtk::Widget {
@@ -656,11 +821,16 @@ fn send_message(page: &Rc<Messages>) {
         date: glib::real_time() / 1000,
         out: true,
         status: "sending".into(),
+        sim: no_sim(),
     }));
     scroll_to_end(&page.chat_scroll);
+    let sim = open_sim(page);
     let page = page.clone();
     glib::spawn_future_local(async move {
-        let body = serde_json::json!({ "address": open.address, "body": text });
+        let mut body = serde_json::json!({ "address": open.address, "body": text });
+        if let Some(sim) = sim {
+            body["sim"] = sim.into();
+        }
         let result = page.ctx.request("sms.send", body).await;
         page.entry.set_sensitive(true);
         match result {
@@ -928,6 +1098,7 @@ mod tests {
             unread: 0,
             out: false,
             photo: String::new(),
+            sim: no_sim(),
         }
     }
 
@@ -1005,5 +1176,37 @@ mod tests {
         ];
         assert_eq!(new_people(all.clone(), &list, 1), vec![c("Bo", "5550199")]);
         assert_eq!(new_people(all, &[], 5).len(), 3);
+    }
+
+    #[test]
+    fn texts_go_out_from_the_right_sim() {
+        let sim = |id, slot, default| Sim {
+            id,
+            slot,
+            name: if slot == 1 {
+                "Net".into()
+            } else {
+                String::new()
+            },
+            default,
+        };
+        let two = [sim(3, 1, false), sim(7, 2, true)];
+        assert_eq!(sim_to_use(&two, None, None), Some(7));
+        assert_eq!(sim_to_use(&two, None, Some(3)), Some(3));
+        assert_eq!(sim_to_use(&two, Some(7), Some(3)), Some(7));
+        // That SIM was taken out of the phone.
+        assert_eq!(sim_to_use(&two, Some(9), Some(8)), Some(7));
+        // "Ask every time": no default.
+        assert_eq!(
+            sim_to_use(&[sim(3, 1, false), sim(7, 2, false)], None, None),
+            Some(3)
+        );
+        // One SIM, or an older phone app: nothing to choose, nothing to show.
+        assert_eq!(sim_to_use(&two[..1], Some(3), Some(3)), None);
+        assert_eq!(sim_to_use(&[], None, Some(3)), None);
+        assert_eq!(sim_label(&two, 3).as_deref(), Some("SIM 1 · Net"));
+        assert_eq!(sim_label(&two, 7).as_deref(), Some("SIM 2"));
+        assert_eq!(sim_label(&two, 9), None);
+        assert_eq!(sim_label(&two[..1], 3), None);
     }
 }

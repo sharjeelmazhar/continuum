@@ -232,10 +232,25 @@ data class SmsThread(
     val out: Boolean,
     /** The contact's photo as a small base64 JPEG ("" = none, or over the reply budget). */
     val photo: String = "",
+    /** The SIM of the latest message ([SimCard.id]), -1 if the phone doesn't say. */
+    val sim: Int = -1,
+)
+
+/** A SIM in the phone. */
+@Serializable
+data class SimCard(
+    /** Android's subscription id. */
+    val id: Int,
+    /** 1 = the first SIM slot. */
+    val slot: Int,
+    /** The network's name, or "". */
+    val name: String,
+    /** The phone's choice for texts. */
+    val default: Boolean,
 )
 
 @Serializable
-data class SmsThreadsReply(val req: Long, val threads: List<SmsThread>)
+data class SmsThreadsReply(val req: Long, val threads: List<SmsThread>, val sims: List<SimCard> = emptyList())
 
 @Serializable
 data class SmsMessages(val req: Long, val thread: Long, val before: Long = 0, val limit: Int = 50)
@@ -248,13 +263,20 @@ data class SmsMessage(
     val date: Long,
     val out: Boolean,
     val status: String,
+    val sim: Int = -1,
 )
 
 @Serializable
 data class SmsMessagesReply(val req: Long, val messages: List<SmsMessage>)
 
 @Serializable
-data class SmsSend(val req: Long, val address: String, val body: String)
+data class SmsSend(
+    val req: Long,
+    val address: String,
+    val body: String,
+    /** The SIM to send from ([SimCard.id]); null = the phone's choice. */
+    val sim: Int? = null,
+)
 
 /** Who to write to: contacts whose name or number matches `query`. */
 @Serializable

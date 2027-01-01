@@ -15,9 +15,11 @@ import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import io.github.sharjeelmazhar.continuum.proto.ContactNumber
 import io.github.sharjeelmazhar.continuum.proto.Limits
+import io.github.sharjeelmazhar.continuum.proto.SimCard
 import io.github.sharjeelmazhar.continuum.proto.SmsMessage
 import io.github.sharjeelmazhar.continuum.proto.SmsThread
 import androidx.core.net.toUri
@@ -30,6 +32,7 @@ class Sms(private val context: Context) {
         /** Contact photos are sent at this size, within this much of the threads reply. */
         const val PHOTO_PX = 96
         const val PHOTOS_BUDGET = 500_000
+        const val SIM_NAME_MAX_BYTES = 60
 
         /** Contact photo URI → base64 JPEG, so refreshing the threads doesn't decode them again. */
         val photoCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
@@ -120,9 +123,47 @@ class Sms(private val context: Context) {
         return SmsData.messages(rows, before, n)
     }
 
-    /** Hands the text to the modem (split into parts as needed). Throws if Android refuses. */
-    fun send(address: String, body: String) {
-        val sms = smsManager() ?: throw IllegalStateException("this phone can't send texts")
+    /**
+     * The SIMs in the phone, by slot. Needs no permission. Android 8 and 9 can't list them without
+     * one: there, those of [seen] (from recent texts) that are still in the phone.
+     */
+    fun sims(seen: Collection<Int>): List<SimCard> = runCatching {
+        val subs = context.getSystemService(SubscriptionManager::class.java)
+        val phone = context.getSystemService(TelephonyManager::class.java)
+        @Suppress("DEPRECATION")
+        val ids = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (0 until phone.phoneCount).flatMap { subs.getSubscriptionIds(it)?.toList().orEmpty() }
+        } else {
+            seen + SubscriptionManager.getDefaultSubscriptionId()
+        }
+        val default = defaultSim()
+        ids.distinct()
+            .map { it to slot(it) }
+            .filter { (id, slot) -> id >= 0 && slot >= 0 }
+            .sortedWith(compareBy({ (_, slot) -> slot }, { (id, _) -> id }))
+            .mapIndexed { i, (id, known) ->
+                // Before Android 10 the slot isn't known: number them in order.
+                val slot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) known else i
+                val name = runCatching { phone.createForSubscriptionId(id)?.simOperatorName }.getOrNull().orEmpty()
+                SimCard(id, slot + 1, Limits.cutUtf8(name.trim(), SIM_NAME_MAX_BYTES), id == default)
+            }
+    }.getOrDefault(emptyList())
+
+    /** The slot a SIM is in, -1 if it isn't in the phone. Before Android 10: 0 for any that is. */
+    private fun slot(sim: Int): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return SubscriptionManager.getSlotIndex(sim)
+        val phone = context.getSystemService(TelephonyManager::class.java)
+        val state = if (sim >= 0) phone?.createForSubscriptionId(sim)?.simState else null
+        return if (state == TelephonyManager.SIM_STATE_READY) 0 else -1
+    }
+
+    /**
+     * Hands the text to the modem (split into parts as needed), from [sim] or else the phone's
+     * choice. Throws if Android refuses.
+     */
+    fun send(address: String, body: String, sim: Int? = null) {
+        if (sim != null && slot(sim) < 0) throw IllegalStateException("that SIM isn't in the phone")
+        val sms = smsManager(sim ?: defaultSim()) ?: throw IllegalStateException("this phone can't send texts")
         val parts = sms.divideMessage(body)
         // Android saves it to "Sent" for us (we aren't the default SMS app).
         sms.sendMultipartTextMessage(address, null, parts, null, null)
@@ -132,9 +173,12 @@ class Sms(private val context: Context) {
      * The SIM for texts. On a two-SIM phone set to ask every time there is no default one, and
      * Android would drop the text: use the phone's main SIM then.
      */
-    private fun smsManager(): SmsManager? {
+    private fun defaultSim(): Int {
         val chosen = SubscriptionManager.getDefaultSmsSubscriptionId()
-        val sim = if (chosen != SubscriptionManager.INVALID_SUBSCRIPTION_ID) chosen else SubscriptionManager.getDefaultSubscriptionId()
+        return if (chosen != SubscriptionManager.INVALID_SUBSCRIPTION_ID) chosen else SubscriptionManager.getDefaultSubscriptionId()
+    }
+
+    private fun smsManager(sim: Int): SmsManager? {
         val known = sim != SubscriptionManager.INVALID_SUBSCRIPTION_ID
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val m = context.getSystemService(SmsManager::class.java)
@@ -161,13 +205,19 @@ class Sms(private val context: Context) {
         }
     }
 
+    /** The column with the SIM, where the table has it. */
+    private fun simColumn(uri: Uri): Array<String> =
+        if (Telephony.Sms.SUBSCRIPTION_ID in columns(uri)) arrayOf(Telephony.Sms.SUBSCRIPTION_ID) else emptyArray()
+
+    private fun sim(c: Cursor, i: Int): Int = if (i >= c.columnCount || c.isNull(i)) -1 else c.getInt(i)
+
     private val columnCache = HashMap<Uri, Set<String>>()
 
     private fun querySms(selection: String?, args: Array<String>?, max: Int): List<SmsRow> {
         val projection = arrayOf(
             Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
             Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.READ, Telephony.Sms.STATUS,
-        )
+        ) + simColumn(Telephony.Sms.CONTENT_URI)
         return read(Telephony.Sms.CONTENT_URI, projection, SmsData.notDeleted(selection, columns(Telephony.Sms.CONTENT_URI)), args, "${Telephony.Sms.DATE} DESC", max) { c ->
             SmsRow(
                 id = c.getLong(0),
@@ -178,16 +228,18 @@ class Sms(private val context: Context) {
                 type = c.getInt(5),
                 read = c.getInt(6) != 0,
                 status = if (c.isNull(7)) -1 else c.getInt(7),
+                sim = sim(c, 8),
             )
         }
     }
 
     /** MMS as "[MMS]" rows; ids are negated so they never clash with SMS ids. */
     private fun queryMms(selection: String?, args: Array<String>?, max: Int): List<SmsRow> {
-        val projection = arrayOf(Telephony.Mms._ID, Telephony.Mms.THREAD_ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms.READ)
+        val projection = arrayOf(Telephony.Mms._ID, Telephony.Mms.THREAD_ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms.READ) +
+            simColumn(Telephony.Mms.CONTENT_URI)
         return runCatching {
             read(Telephony.Mms.CONTENT_URI, projection, SmsData.notDeleted(selection, columns(Telephony.Mms.CONTENT_URI)), args, "${Telephony.Mms.DATE} DESC", max) { c ->
-                SmsRow(-c.getLong(0), c.getLong(1), "", SmsData.MMS_TEXT, c.getLong(2) * 1000, SmsData.mmsType(c.getInt(3)), c.getInt(4) != 0)
+                SmsRow(-c.getLong(0), c.getLong(1), "", SmsData.MMS_TEXT, c.getLong(2) * 1000, SmsData.mmsType(c.getInt(3)), c.getInt(4) != 0, sim = sim(c, 5))
             }
         }.getOrDefault(emptyList())
     }

@@ -17,6 +17,8 @@ data class SmsRow(
     val read: Boolean,
     /** `Telephony.Sms.STATUS` (-1 none, 64 failed). */
     val status: Int = -1,
+    /** Subscription id of the SIM, -1 unknown. */
+    val sim: Int = -1,
 )
 
 object SmsData {
@@ -87,6 +89,7 @@ object SmsData {
                 date = r.date,
                 unread = unread[r.thread] ?: 0,
                 out = isOut(r.type),
+                sim = r.sim,
             )
         }
     }
@@ -103,7 +106,7 @@ object SmsData {
             val body = Limits.cutUtf8(r.body, Limits.SMS_BODY_MAX * 4)
             bytes += body.toByteArray(Charsets.UTF_8).size + r.address.length + 96
             if (bytes > Limits.MESSAGES_BUDGET && picked.isNotEmpty()) break
-            picked += SmsMessage(r.id, r.address, body, r.date, isOut(r.type), status(r.type, r.status))
+            picked += SmsMessage(r.id, r.address, body, r.date, isOut(r.type), status(r.type, r.status), r.sim)
         }
         picked.reverse()
         return picked

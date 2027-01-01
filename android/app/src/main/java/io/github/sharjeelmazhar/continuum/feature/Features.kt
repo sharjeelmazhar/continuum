@@ -185,7 +185,7 @@ class Features(
                 val r = msg.parse(SmsThreads.serializer())
                 if (!sms.canRead()) return replyError(replyType, req, ErrorReply.PERMISSION)
                 if (Protocol.CAP_SMS in peerCaps) smsWatcher.start()
-                reply(replyType, SmsThreadsReply.serializer(), SmsThreadsReply(req, sms.threads(Limits.limit(r.limit))))
+                reply(replyType, SmsThreadsReply.serializer(), sms.threads(Limits.limit(r.limit)).let { SmsThreadsReply(req, it, sms.sims(it.map { t -> t.sim })) })
             }
             FeatureType.SMS_MESSAGES -> {
                 val r = msg.parse(SmsMessages.serializer())
@@ -214,7 +214,7 @@ class Features(
                 val address = Limits.smsAddress(r.address) ?: throw BadRequest()
                 val body = Limits.smsBody(r.body) ?: throw BadRequest()
                 if (!sms.canSend()) return replyError(replyType, req, ErrorReply.PERMISSION)
-                sms.send(address, body)
+                sms.send(address, body, r.sim)
                 reply(replyType, Ack.serializer(), Ack(req))
             }
         }

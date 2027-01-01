@@ -96,4 +96,14 @@ class SmsDataTest {
         val rows = listOf(c("Alex", "+1 555 010 0123"), c("Alex", "5550100123"), c("Bo", ""), c("Cy", "555-0199"), c("Di", "555-0188"))
         assertEquals(listOf(c("Alex", "+1 555 010 0123"), c("Cy", "555-0199")), SmsData.contacts(rows, 2))
     }
+
+    @Test
+    fun `threads and messages carry their SIM`() {
+        val rows = listOf(
+            SmsRow(2, 1, "5550101", "new", 20, SmsData.TYPE_SENT, true, sim = 4),
+            SmsRow(1, 1, "5550101", "old", 10, SmsData.TYPE_INBOX, true, sim = 3),
+        )
+        assertEquals(listOf(4), SmsData.threads(rows, 10) { "" }.map { it.sim })
+        assertEquals(listOf(3, 4), SmsData.messages(rows, 0, 10).map { it.sim })
+    }
 }

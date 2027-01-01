@@ -56,12 +56,13 @@ class RequestsTest {
         assertEquals(setOf("req", "path", "entries"), keys(Envelope.of("x", FilesListReply.serializer(), FilesListReply(1, "", listOf(entry))).body))
         val cut = Envelope.of("x", FilesListReply.serializer(), FilesListReply(1, "", listOf(entry), true)).body
         assertEquals("true", cut["truncated"]!!.jsonPrimitive.content)
+        assertEquals(SmsSend(6, "1", "hi", 2), parse("""{"type":"sms.send","body":{"req":6,"address":"1","body":"hi","sim":2}}""").body(SmsSend.serializer()))
         val thread = SmsThread(1, "+1", "", "hey", 5, 2, true)
         val threads = Envelope.of("x", SmsThreadsReply.serializer(), SmsThreadsReply(1, listOf(thread))).body
-        assertEquals(setOf("req", "threads"), keys(threads))
-        assertEquals(setOf("thread", "address", "name", "snippet", "date", "unread", "out", "photo"), keys(WireJson.encodeToJsonElement(SmsThread.serializer(), thread).jsonObject))
+        assertEquals(setOf("req", "threads", "sims"), keys(threads))
+        assertEquals(setOf("thread", "address", "name", "snippet", "date", "unread", "out", "photo", "sim"), keys(WireJson.encodeToJsonElement(SmsThread.serializer(), thread).jsonObject))
         val m = SmsMessage(1, "+1", "b", 2, false, "received")
-        assertEquals(setOf("id", "address", "body", "date", "out", "status"), keys(WireJson.encodeToJsonElement(SmsMessage.serializer(), m).jsonObject))
+        assertEquals(setOf("id", "address", "body", "date", "out", "status", "sim"), keys(WireJson.encodeToJsonElement(SmsMessage.serializer(), m).jsonObject))
         val n = NotifPosted("k", "p", "App", "t", "x", 1, "", true, listOf("Mark read"), false)
         assertEquals(
             setOf("key", "pkg", "app", "title", "text", "time", "icon", "reply", "actions", "silent", "own"),

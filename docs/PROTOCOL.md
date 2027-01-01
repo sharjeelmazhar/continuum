@@ -153,7 +153,10 @@ dropped and every field is cut on the phone too. On the desktop, `continuum-ping
 | `sms.threads` | `req`, `limit` 1–200 | `threads`: `[{ "thread" (i64), "address", "name" (contact name or ""), "snippet", "date" (ms), "unread" (count), "out" (last message was sent by the phone), "photo" (0.5.1+: the contact's photo, 96 px base64 JPEG, or "" when there is none or the 500 KB photo budget is used up) }]`, newest first |
 | `sms.messages` | `req`, `thread`, `before` (ms, 0 = newest), `limit` 1–200 | `messages`: `[{ "id", "address", "body", "date", "out", "status" ("sent", "sending", "failed", "received") }]`, **oldest first** (the newest `limit` messages older than `before`) |
 | `sms.send` | `req`, `address`, `body` (1–5000 characters) | `{}` once the phone has handed it to the modem |
+| `sms.send` with `sim` (0.5.20+) | `sim`: a SIM id from `sms.threads`; left out = the phone's choice | error `that SIM isn't in the phone` if it was taken out |
 | `contacts.search` (cap `contacts`, 0.5.19+) | `req`, `query` (1–64 characters, part of a name or number), `limit` 1–20 | `contacts`: `[{ "name", "number" }]`, by name, each number once; needs Messages and contacts access |
+
+0.5.20+: the `sms.threads` reply also has `sims`: `[{ "id", "slot" (1 = first), "name" (network or ""), "default" (the phone's choice for texts) }]`, and every thread (its latest message) and message has `sim`, the id of its SIM (-1 unknown, and it may be a SIM no longer in the phone).
 
 A `sms.messages` page may hold fewer than `limit` messages: the phone keeps the reply under
 about 800 KB (each body at most 20,000 bytes) by leaving out the oldest, so paging with `before`
