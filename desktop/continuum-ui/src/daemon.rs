@@ -20,6 +20,8 @@ pub trait Daemon {
     fn send_files(&self, id: &str, paths: &[&str]) -> zbus::Result<String>;
     fn request(&self, id: &str, kind: &str, body: &str) -> zbus::Result<String>;
     fn fetch_photo(&self, id: &str, photo: i64) -> zbus::Result<String>;
+    fn view_photo(&self, id: &str, photo: i64) -> zbus::Result<String>;
+    fn stop_view(&self, id: &str) -> zbus::Result<()>;
     fn list_notifications(&self, id: &str) -> zbus::Result<String>;
     fn fetch_file(&self, id: &str, path: &str, version: &str, save: bool) -> zbus::Result<String>;
     fn command(&self, id: &str, kind: &str, body: &str) -> zbus::Result<()>;

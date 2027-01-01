@@ -80,6 +80,9 @@ pub struct Photos {
     /// Pictures currently showing a photo, to fill in when its thumbnail arrives.
     bound: RefCell<HashMap<i64, glib::WeakRef<gtk::Picture>>>,
     queue: RefCell<Vec<i64>>,
+    /// Thumbnails the viewer needs next; they go before the grid's.
+    wanted: RefCell<Vec<i64>>,
+    viewer: RefCell<std::rc::Weak<Viewer>>,
     requested: RefCell<HashSet<i64>>,
     fetching: Cell<bool>,
     device: RefCell<String>,
@@ -112,6 +115,8 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         textures: RefCell::default(),
         bound: RefCell::default(),
         queue: RefCell::default(),
+        wanted: RefCell::default(),
+        viewer: RefCell::default(),
         requested: RefCell::default(),
         fetching: Cell::new(false),
         device: RefCell::default(),
@@ -376,7 +381,30 @@ impl Photos {
         if let Some(p) = self.bound.borrow().get(&id).and_then(|w| w.upgrade()) {
             p.set_paintable(Some(&t));
         }
-        self.textures.borrow_mut().insert(id, t);
+        self.textures.borrow_mut().insert(id, t.clone());
+        if let Some(v) = self.viewer.borrow().upgrade() {
+            v.thumb_arrived(id, &t);
+        }
+    }
+
+    /// Asks for missing thumbnails around `pos` (nearest first), for going through the gallery
+    /// faster than full photos arrive.
+    fn want_around(self: &Rc<Self>, pos: u32) {
+        let dir = ctx::cache_dir("thumbs-480", &self.device.borrow());
+        let reach = THUMBS_PER_REQUEST as i32 / 2;
+        let ids: Vec<i64> = std::iter::once(0)
+            .chain((1..reach).flat_map(|d| [d, -d]))
+            .filter_map(|by| self.photo_at(step(pos, by, self.store.n_items())?))
+            .map(|p| p.id)
+            .filter(|id| {
+                !self.textures.borrow().contains_key(id) && !dir.join(format!("{id}.jpg")).exists()
+            })
+            .collect();
+        let any = !ids.is_empty();
+        self.wanted.replace(ids);
+        if any {
+            fetch_thumbs(self);
+        }
     }
 }
 
@@ -533,8 +561,14 @@ fn fetch_thumbs(page: &Rc<Photos>) {
                 // Only what is still on screen; scrolled-past ones are asked for again later.
                 let bound = page.bound.borrow();
                 q.retain(|id| bound.contains_key(id));
-                let take = q.len().min(THUMBS_PER_REQUEST);
-                q.drain(..take).collect()
+                let mut ids = page.wanted.take();
+                // They may have come with the batch before.
+                ids.retain(|id| !page.textures.borrow().contains_key(id));
+                let take = q.len().min(THUMBS_PER_REQUEST.saturating_sub(ids.len()));
+                ids.extend(q.drain(..take));
+                let mut seen = HashSet::new();
+                ids.retain(|id| seen.insert(*id));
+                ids
             };
             {
                 let mut req = page.requested.borrow_mut();
@@ -762,6 +796,7 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         file: RefCell::default(),
         player: RefCell::default(),
     });
+    page.viewer.replace(Rc::downgrade(&v));
     for (button, by) in [(&prev, -1), (&next, 1)] {
         let weak = Rc::downgrade(&v);
         button.connect_clicked(move |_| {
@@ -907,6 +942,7 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
             if let Some(v) = keep.take() {
                 v.turn.set(v.turn.get() + 1);
                 v.player.take();
+                v.page.ctx.stop_view();
                 if v.pos.get() != pos {
                     v.show_in_grid();
                 }
@@ -1135,6 +1171,9 @@ impl Viewer {
             self.stack.remove(&old);
         }
 
+        // What the previous photo was still downloading would only slow this one down.
+        self.page.ctx.stop_view();
+        self.page.want_around(self.pos.get());
         let weak = Rc::downgrade(self);
         let ctx = self.page.ctx.clone();
         glib::spawn_future_local(async move {
@@ -1145,19 +1184,37 @@ impl Viewer {
                     return;
                 }
             }
-            let result = ctx.fetch_photo(photo.id).await;
+            let result = ctx.view_photo(photo.id).await;
             let Some(v) = current() else { return };
             match result {
                 Ok(path) if video => v.play(path, clicked),
-                Ok(path) => v.show_photo(path),
+                Ok(path) => {
+                    // Decoding a big photo takes a moment: not on the thread that draws.
+                    drop(v);
+                    let file = path.clone();
+                    let texture = gtk::gio::spawn_blocking(move || load_upright(&file)).await;
+                    if let Some(v) = current() {
+                        v.show_photo(path, texture.ok().flatten());
+                    }
+                }
                 Err(e) if video => v.failed("Couldn't Get the Video", &e.text()),
                 Err(e) => v.failed("Couldn't Load the Photo", &e.text()),
             }
         });
     }
 
-    fn show_photo(self: &Rc<Self>, path: std::path::PathBuf) {
-        let Some(texture) = load_upright(&path) else {
+    /// The small picture of a photo that had none yet, until the real one is here.
+    fn thumb_arrived(&self, id: i64, thumb: &gdk::Texture) {
+        if self.photo.borrow().id == id
+            && self.stack.visible_child_name().as_deref() == Some("loading")
+        {
+            self.picture.set_paintable(Some(thumb));
+            self.stack.set_visible_child_name("photo");
+        }
+    }
+
+    fn show_photo(self: &Rc<Self>, path: std::path::PathBuf, texture: Option<gdk::Texture>) {
+        let Some(texture) = texture else {
             self.failed(
                 "Couldn't Show the Photo",
                 "This photo's format can't be shown here",

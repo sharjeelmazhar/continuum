@@ -322,6 +322,11 @@ async fn run(args: Args) -> Result<(), String> {
         None
     };
 
+    // Only the one service that runs touches the cache.
+    if args.dbus {
+        continuumd::cache::trim();
+    }
+
     let listener = bind_preferred(args.port).await?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     daemon.port.store(port, Ordering::Relaxed);

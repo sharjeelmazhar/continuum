@@ -85,6 +85,10 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     next_conn: AtomicU64,
     pub events: broadcast::Sender<Event>,
+    /// What the photo viewer is loading, per phone: notified to give it up.
+    views: Mutex<HashMap<String, Arc<Notify>>>,
+    /// The viewer wants something: preloading steps aside.
+    view_started: Notify,
 }
 
 impl Daemon {
@@ -111,6 +115,8 @@ impl Daemon {
             device_type,
             port: AtomicU16::new(0),
             store,
+            views: Mutex::default(),
+            view_started: Notify::new(),
             inner: Mutex::new(Inner {
                 devices,
                 live: HashMap::new(),
@@ -474,6 +480,8 @@ impl Daemon {
         let Waiter::Fetch(mut rx, progress) = waiter else {
             unreachable!()
         };
+        // Also when the caller gives up on the download.
+        let _guard = self.requests.cancel_on_drop(req);
         let msg = Message {
             kind: kind.to_owned(),
             body,
@@ -498,6 +506,69 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    /// Downloads for the photo viewer, which shows one thing at a time: whatever it was still
+    /// loading from this phone is given up (`cancelled`), so it never holds this one up.
+    pub async fn fetch_for_view(
+        &self,
+        id: &str,
+        body: serde_json::Value,
+        dest: Destination,
+    ) -> Result<std::path::PathBuf, String> {
+        let stop = Arc::new(Notify::new());
+        self.replace_view(id, Some(stop.clone()));
+        self.view_started.notify_waiters();
+        let fetch = async {
+            // The phone may need a moment to notice that earlier downloads were given up.
+            for _ in 0..15 {
+                let r = self
+                    .fetch(id, "photos.fetch", body.clone(), dest.clone())
+                    .await;
+                if r.as_ref().err().is_none_or(|e| e != "busy") {
+                    return r;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err("the phone is busy with other downloads".to_owned())
+        };
+        let result = tokio::select! {
+            r = fetch => r,
+            _ = stop.notified() => Err("cancelled".to_owned()),
+        };
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if views.get(id).is_some_and(|v| Arc::ptr_eq(v, &stop)) {
+            views.remove(id);
+        }
+        result
+    }
+
+    /// The viewer moved on to something already here, or closed.
+    pub fn stop_view(&self, id: &str) {
+        self.replace_view(id, None);
+    }
+
+    fn replace_view(&self, id: &str, new: Option<Arc<Notify>>) {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let old = match new {
+            Some(n) => views.insert(id.to_owned(), n),
+            None => views.remove(id),
+        };
+        if let Some(old) = old {
+            old.notify_one();
+        }
+    }
+
+    pub fn is_viewing(&self, id: &str) -> bool {
+        self.views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
+    /// Returns when the viewer starts a download.
+    pub fn view_starts(&self) -> tokio::sync::futures::Notified<'_> {
+        self.view_started.notified()
     }
 
     /// Fire-and-forget commands: dismiss/reply/act on a phone notification, ring the phone.

@@ -44,7 +44,13 @@ impl Api {
     ) -> zbus::fdo::Result<String> {
         let (daemon, id, kind) = (self.daemon.clone(), id.to_owned(), kind.to_owned());
         let path = self
-            .on_tokio(async move { daemon.fetch(&id, &kind, body, dest).await })
+            .on_tokio(async move {
+                let r = daemon.fetch(&id, &kind, body, dest).await;
+                if r.is_ok() {
+                    crate::cache::trim();
+                }
+                r
+            })
             .await?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -196,16 +202,39 @@ impl Api {
 
     /// Downloads a photo or video (MediaStore id) into the cache and returns its path.
     async fn fetch_photo(&self, id: &str, photo: i64) -> zbus::fdo::Result<String> {
-        let dir = sysinfo::cache_dir().join("photos").join(hex_only(id));
-        if let Some(hit) = cached(&dir, &format!("{photo}-")) {
+        let dest = photo_dest(id, photo);
+        if let Some(hit) = cached(&dest.dir, &dest.prefix) {
             return Ok(hit);
         }
-        let dest = Destination {
-            dir,
-            prefix: format!("{photo}-"),
-        };
         let body = serde_json::json!({ "id": photo });
         self.download(id, "photos.fetch", body, dest).await
+    }
+
+    /// Like `FetchPhoto`, for the photo viewer: gives up what an earlier `ViewPhoto` for this
+    /// phone is still downloading (that call fails with `cancelled`).
+    async fn view_photo(&self, id: &str, photo: i64) -> zbus::fdo::Result<String> {
+        let dest = photo_dest(id, photo);
+        if let Some(hit) = cached(&dest.dir, &dest.prefix) {
+            self.daemon.stop_view(id);
+            return Ok(hit);
+        }
+        let body = serde_json::json!({ "id": photo });
+        let (daemon, id) = (self.daemon.clone(), id.to_owned());
+        let path = self
+            .on_tokio(async move {
+                let r = daemon.fetch_for_view(&id, body, dest).await;
+                if r.is_ok() {
+                    crate::cache::trim();
+                }
+                r
+            })
+            .await?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// The viewer closed or moved on: gives up what it was downloading.
+    fn stop_view(&self, id: &str) {
+        self.daemon.stop_view(id);
     }
 
     /// Downloads a file from the phone's storage (path relative to its root). With `save`, it
@@ -492,13 +521,23 @@ fn hex_only(id: &str) -> String {
 
 /// A download finished earlier: a file in `dir` whose name starts with `prefix` (partial
 /// downloads are hidden `.download-*` files and never match).
-fn cached(dir: &std::path::Path, prefix: &str) -> Option<String> {
-    std::fs::read_dir(dir)
+pub(crate) fn photo_dest(id: &str, photo: i64) -> Destination {
+    Destination {
+        dir: sysinfo::cache_dir().join("photos").join(hex_only(id)),
+        prefix: format!("{photo}-"),
+    }
+}
+
+/// A file already in the cache; finding it counts as using it.
+pub(crate) fn cached(dir: &std::path::Path, prefix: &str) -> Option<String> {
+    let hit = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .find(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             name.starts_with(prefix) && !name.starts_with('.')
         })
-        .map(|e| e.path().to_string_lossy().into_owned())
+        .map(|e| e.path())?;
+    crate::cache::touch(&hit);
+    Some(hit.to_string_lossy().into_owned())
 }

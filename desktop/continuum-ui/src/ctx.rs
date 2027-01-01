@@ -117,6 +117,26 @@ impl Ctx {
         false
     }
 
+    /// [`fetch_photo`](Self::fetch_photo) for the viewer: gives up what it was still loading.
+    pub async fn view_photo(&self, photo: i64) -> Result<PathBuf, ReqError> {
+        let (Some(p), Some(d)) = (self.proxy(), self.device()) else {
+            return Err(ReqError::Offline);
+        };
+        p.view_photo(&d.id, photo)
+            .await
+            .map(PathBuf::from)
+            .map_err(dbus_error)
+    }
+
+    /// The viewer doesn't need what it is loading any more.
+    pub fn stop_view(&self) {
+        if let (Some(p), Some(d)) = (self.proxy(), self.device()) {
+            glib::spawn_future_local(async move {
+                let _ = p.stop_view(&d.id).await;
+            });
+        }
+    }
+
     pub async fn fetch_photo(&self, photo: i64) -> Result<PathBuf, ReqError> {
         let (Some(p), Some(d)) = (self.proxy(), self.device()) else {
             return Err(ReqError::Offline);

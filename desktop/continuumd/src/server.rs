@@ -278,6 +278,7 @@ async fn data_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         device.name,
                         started.elapsed().as_secs_f64()
                     ),
+                    Err(e) if e == "cancelled" => {}
                     Err(e) => warn!("download from {} failed: {e}", device.name),
                 }
                 let _ = reader.rd.shutdown().await;

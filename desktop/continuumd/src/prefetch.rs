@@ -1,5 +1,5 @@
 //! Gallery preload: when a phone connects, the newest page of its gallery and their
-//! thumbnails are saved where the app looks first (`~/.cache/continuum/gallery/<id>/list.json`
+//! thumbnails (and the newest few photos themselves) are saved where the app looks first (`~/.cache/continuum/gallery/<id>/list.json`
 //! and `thumbs-480/<id>/<photo>.jpg`), so opening the app shows them at once.
 
 use std::path::{Path, PathBuf};
@@ -15,15 +15,21 @@ use crate::state::Daemon;
 const PAGE: usize = 120;
 const THUMB_PX: u32 = 480;
 const PER_REQUEST: usize = 24;
+/// The newest photos and videos that are downloaded in full, unless they are big.
+const ORIGINALS: usize = 25;
+const ORIGINAL_MAX: u64 = 25 << 20;
+const ORIGINALS_TOTAL: u64 = 150 << 20;
 
 #[derive(Deserialize)]
 struct List {
     items: Vec<Item>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy)]
 struct Item {
     id: i64,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +114,51 @@ pub async fn gallery(daemon: Arc<Daemon>, device: String) {
         todo = missing(&thumbs, &todo);
     }
     tracing::debug!("preloaded the gallery list and {fetched} thumbnails");
+    originals(&daemon, &device, &worth_preloading(&list.items)).await;
+}
+
+/// The newest items, without big videos and within a total.
+fn worth_preloading(items: &[Item]) -> Vec<i64> {
+    let mut total = 0;
+    items
+        .iter()
+        .take(ORIGINALS)
+        .filter(|i| {
+            let fits = i.size > 0 && i.size <= ORIGINAL_MAX && total + i.size <= ORIGINALS_TOTAL;
+            if fits {
+                total += i.size;
+            }
+            fits
+        })
+        .map(|i| i.id)
+        .collect()
+}
+
+/// Downloads these, one at a time, so the viewer shows them at once. Steps aside whenever the
+/// viewer is loading something itself.
+async fn originals(daemon: &Arc<Daemon>, device: &str, ids: &[i64]) {
+    for &id in ids {
+        loop {
+            let view_starts = daemon.view_starts();
+            while daemon.is_viewing(device) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            if !daemon.is_connected(device) {
+                return;
+            }
+            let dest = crate::dbus::photo_dest(device, id);
+            if crate::dbus::cached(&dest.dir, &dest.prefix).is_some() {
+                break;
+            }
+            let body = serde_json::json!({ "id": id });
+            tokio::select! {
+                // One that fails (deleted, no access) is skipped.
+                _ = daemon.fetch(device, "photos.fetch", body, dest) => break,
+                _ = view_starts => {}
+            }
+        }
+    }
+    crate::cache::trim();
 }
 
 #[cfg(test)]
@@ -120,6 +171,19 @@ mod tests {
         write_atomic(tmp.path(), "2.jpg", b"x").unwrap();
         assert_eq!(missing(tmp.path(), &[1, 2, 3]), vec![1, 3]);
         assert!(!tmp.path().join("2.jpg.part").exists());
+    }
+
+    #[test]
+    fn only_the_newest_and_not_the_biggest_are_preloaded() {
+        let mb = |id, n: u64| Item { id, size: n << 20 };
+        assert_eq!(
+            worth_preloading(&[mb(1, 3), mb(2, 80), mb(3, 0), mb(4, 5)]),
+            [1, 4]
+        );
+        let many: Vec<Item> = (0..60).map(|i| mb(i, 2)).collect();
+        assert_eq!(worth_preloading(&many).len(), ORIGINALS);
+        let big: Vec<Item> = (0..60).map(|i| mb(i, 20)).collect();
+        assert_eq!(worth_preloading(&big).len(), 7);
     }
 
     #[test]

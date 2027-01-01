@@ -158,6 +158,17 @@ impl Requests {
         self.lock().retain(|_, p| p.device() != device);
     }
 
+    /// Forgets request `req` (if it is still waiting) when the returned guard is dropped.
+    pub fn cancel_on_drop(&self, req: u32) -> impl Drop + '_ {
+        struct Guard<'a>(&'a Requests, u32);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.cancel(self.1);
+            }
+        }
+        Guard(self, req)
+    }
+
     pub fn cancel(&self, req: u32) {
         if let Some(Pending::Fetch {
             download: Some(d), ..
@@ -332,10 +343,14 @@ pub async fn receive_raw<R: AsyncRead + Unpin>(f: RawFetch, stream: &mut R) -> R
         dest,
         download,
         progress,
-        tx,
+        mut tx,
     } = f;
     let part_path = download.part_path.clone();
-    let result = read_raw(&dest, download, &progress, stream).await;
+    let result = tokio::select! {
+        r = read_raw(&dest, download, &progress, stream) => r,
+        // Nobody wants it any more. Closing the connection makes the phone stop sending.
+        _ = tx.closed() => Err("cancelled".to_owned()),
+    };
     if result.is_err() {
         let _ = std::fs::remove_file(&part_path);
     }
@@ -544,6 +559,28 @@ mod tests {
         let path = rx.await.unwrap().unwrap();
         assert_eq!(path, dir.path().join("7-big.bin"));
         assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn cancelled_raw_download_stops_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Requests::default();
+        let (req, w) = r.register_with("phone", dest(&dir), Some(TOKEN.into()));
+        r.deliver("phone", raw_reply(req, 5_000_000));
+        let TakeRaw::Ready(f) = r.take_raw("phone", TOKEN) else {
+            panic!()
+        };
+        // The phone sent a little and is still sending.
+        let (mut phone, mut computer) = tokio::io::duplex(1 << 16);
+        tokio::io::AsyncWriteExt::write_all(&mut phone, &[1u8; 1000])
+            .await
+            .unwrap();
+        let receiving = tokio::spawn(async move { receive_raw(*f, &mut computer).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!receiving.is_finished());
+        drop(w);
+        assert_eq!(receiving.await.unwrap().unwrap_err(), "cancelled");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
