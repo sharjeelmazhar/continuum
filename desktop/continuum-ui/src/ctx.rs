@@ -195,6 +195,15 @@ pub fn status_page(icon: &str, title: &str, text: &str) -> adw::StatusPage {
         .build()
 }
 
+/// For a status page's child: the same button everywhere something can be tried again.
+pub fn retry_button() -> gtk::Button {
+    gtk::Button::builder()
+        .label("Try Again")
+        .halign(gtk::Align::Center)
+        .css_classes(["pill"])
+        .build()
+}
+
 /// The status page for a failed request.
 pub fn error_page(e: &ReqError, what: &str) -> adw::StatusPage {
     match e {

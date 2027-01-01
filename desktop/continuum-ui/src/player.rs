@@ -12,6 +12,8 @@ use gstreamer::prelude::*;
 
 pub struct Player {
     pub widget: gtk::Box,
+    /// The play/pause button.
+    pub play: gtk::Button,
     playbin: gst::Element,
 }
 
@@ -70,7 +72,11 @@ impl Player {
         widget.append(&picture);
         widget.append(&controls);
 
-        let player = Rc::new(Self { widget, playbin });
+        let player = Rc::new(Self {
+            widget,
+            play: play.clone(),
+            playbin,
+        });
         let playing = Rc::new(Cell::new(true));
         // Set while we move the slider ourselves, so it isn't taken as the user seeking.
         let updating = Rc::new(Cell::new(false));

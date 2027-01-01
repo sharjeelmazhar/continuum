@@ -59,6 +59,9 @@ pub struct Photos {
     /// Square tiles (cropped, like Apple Photos) or each photo's own shape.
     pub fit: gtk::ToggleButton,
     store: gtk::gio::ListStore,
+    grid: glib::WeakRef<gtk::GridView>,
+    /// How many items the phone has; the list loads page by page.
+    total: Cell<u64>,
     /// Ctrl/Shift-click or right-click to select several; Copy puts them on the clipboard.
     selection: gtk::MultiSelection,
     /// Where a Shift-click range starts.
@@ -96,6 +99,8 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
             .tooltip_text("Show Whole Photos")
             .build(),
         store: store.clone(),
+        grid: glib::WeakRef::new(),
+        total: Cell::new(0),
         selection: gtk::MultiSelection::new(Some(store.clone())),
         anchor: Cell::new(0),
         dragged: Cell::new(false),
@@ -192,6 +197,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         .min_columns(2)
         .css_classes(["photo-grid"])
         .build();
+    page.grid.set(Some(&grid));
     {
         // Clicks are ours, not the grid's: plain click opens, Ctrl/Shift-click select,
         // right-click offers Copy for everything selected. Left clicks act on release, so a
@@ -439,6 +445,7 @@ fn show_list(page: &Rc<Photos>, r: ListReply, replace: bool) {
             page.store.extend_from_slice(&objs);
         }
     }
+    page.total.set(r.total);
     page.subtitle.set_label(&match r.total {
         0 => String::new(),
         1 => "1 item".into(),
@@ -496,11 +503,7 @@ fn load_more(page: &Rc<Photos>) {
 }
 
 fn show_status(page: &Photos, status: adw::StatusPage) {
-    let retry = gtk::Button::builder()
-        .label("Try Again")
-        .halign(gtk::Align::Center)
-        .css_classes(["pill"])
-        .build();
+    let retry = ctx::retry_button();
     let weak = page.widget.downgrade();
     retry.connect_clicked(move |_| {
         if let Some(w) = weak.upgrade() {
@@ -612,6 +615,10 @@ const ARROWS_MS: u64 = 2000;
 const SETTLE_MS: u64 = 200;
 /// Ask for more of the gallery when the viewer gets this close to the end of the list.
 const NEAR_END: u32 = 20;
+const MAX_ZOOM: f64 = 8.0;
+const ZOOM_STEP: f64 = 1.25;
+/// Where a double click zooms to.
+const CLICK_ZOOM: f64 = 2.5;
 
 /// The full-size viewer. Left/Right (or the buttons that appear when the mouse moves) go
 /// through the gallery.
@@ -622,6 +629,10 @@ struct Viewer {
     /// "loading", "photo", and, made when needed, "status" and "player".
     stack: gtk::Stack,
     picture: gtk::Picture,
+    /// Around the picture, to move about when it is zoomed in. 1 = the whole photo.
+    scroller: gtk::ScrolledWindow,
+    zoom: Cell<f64>,
+    toasts: adw::ToastOverlay,
     copy: gtk::Button,
     open: gtk::Button,
     prev: gtk::Button,
@@ -670,7 +681,8 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         .hexpand(true)
         .vexpand(true)
         .build();
-    stack.add_named(&picture, Some("photo"));
+    let scroller = gtk::ScrolledWindow::builder().child(&picture).build();
+    stack.add_named(&scroller, Some("photo"));
 
     let copy = gtk::Button::builder()
         .icon_name("edit-copy-symbolic")
@@ -717,7 +729,10 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
 
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(&overlay));
+    // Messages show on top of the photo; the window's own would be behind this dialog.
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&overlay));
+    view.set_content(Some(&toasts));
     let dialog = adw::Dialog::builder()
         .content_width(900)
         .content_height(680)
@@ -731,6 +746,9 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         title,
         stack,
         picture,
+        scroller: scroller.clone(),
+        zoom: Cell::new(1.0),
+        toasts,
         copy: copy.clone(),
         open: open.clone(),
         prev: prev.clone(),
@@ -778,6 +796,11 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
             .build();
         let weak = Rc::downgrade(&v);
         keys.connect_key_pressed(move |_, key, _, mods| {
+            if let Some(v) = weak.upgrade()
+                && v.shortcut(key, mods)
+            {
+                return glib::Propagation::Stop;
+            }
             let by = match key {
                 gdk::Key::Left | gdk::Key::KP_Left => -1,
                 gdk::Key::Right | gdk::Key::KP_Right => 1,
@@ -826,12 +849,67 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         overlay.add_controller(motion);
     }
     {
+        // Zoom: Ctrl+wheel and double click, towards the mouse. Zoomed in, drag moves about.
+        let wheel = gtk::EventControllerScroll::builder()
+            .flags(gtk::EventControllerScrollFlags::VERTICAL)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(&v);
+        wheel.connect_scroll(move |c, _, dy| {
+            let ctrl = c
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            let Some(v) = weak.upgrade().filter(|_| ctrl) else {
+                return glib::Propagation::Proceed;
+            };
+            v.zoom_to(v.zoom.get() * ZOOM_STEP.powf(-dy), v.mouse.get());
+            glib::Propagation::Stop
+        });
+        scroller.add_controller(wheel);
+
+        let double = gtk::GestureClick::new();
+        let weak = Rc::downgrade(&v);
+        double.connect_pressed(move |_, n, x, y| {
+            if let Some(v) = weak.upgrade().filter(|_| n == 2) {
+                let to = if v.zoom.get() > 1.0 { 1.0 } else { CLICK_ZOOM };
+                v.zoom_to(to, Some((x, y)));
+            }
+        });
+        scroller.add_controller(double);
+
+        let pan = gtk::GestureDrag::new();
+        let from = Rc::new(Cell::new((0.0, 0.0)));
+        let (weak, start) = (Rc::downgrade(&v), from.clone());
+        pan.connect_drag_begin(move |_, _, _| {
+            if let Some(v) = weak.upgrade() {
+                let (h, w) = (v.scroller.hadjustment(), v.scroller.vadjustment());
+                start.set((h.value(), w.value()));
+            }
+        });
+        let weak = Rc::downgrade(&v);
+        pan.connect_drag_update(move |g, dx, dy| {
+            let Some(v) = weak.upgrade().filter(|v| v.zoom.get() > 1.0) else {
+                return;
+            };
+            if dx.abs() + dy.abs() > 4.0 {
+                g.set_state(gtk::EventSequenceState::Claimed);
+            }
+            let (x, y) = from.get();
+            v.scroller.hadjustment().set_value(x - dx);
+            v.scroller.vadjustment().set_value(y - dy);
+        });
+        scroller.add_controller(pan);
+    }
+    {
         // The dialog keeps the viewer alive; closing it also stops a playing video.
         let keep = RefCell::new(Some(v.clone()));
         dialog.connect_closed(move |_| {
             if let Some(v) = keep.take() {
                 v.turn.set(v.turn.get() + 1);
                 v.player.take();
+                if v.pos.get() != pos {
+                    v.show_in_grid();
+                }
                 if let Some(t) = v.hide_arrows.take() {
                     t.remove();
                 }
@@ -843,7 +921,109 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
     v.show(true);
 }
 
+/// `zoom` within limits; close to the whole photo counts as the whole photo.
+fn clamp_zoom(zoom: f64) -> f64 {
+    if zoom < 1.05 { 1.0 } else { zoom.min(MAX_ZOOM) }
+}
+
+/// The scroll position that keeps the point `at` (from the edge of the view) in place when a
+/// picture scrolled to `value` grows by `factor`.
+fn keep_point(value: f64, at: f64, factor: f64) -> f64 {
+    ((value + at) * factor - at).max(0.0)
+}
+
 impl Viewer {
+    /// Handles the viewer's shortcuts other than Left/Right; false if it isn't one.
+    fn shortcut(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> bool {
+        use gdk::Key;
+        if mods.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+            return false;
+        }
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        match key {
+            Key::c if ctrl => self.copy(),
+            Key::s if ctrl => self.save(),
+            Key::o if ctrl => self.launch(),
+            Key::plus | Key::equal | Key::KP_Add => {
+                self.zoom_to(self.zoom.get() * ZOOM_STEP, None);
+            }
+            Key::minus | Key::KP_Subtract => self.zoom_to(self.zoom.get() / ZOOM_STEP, None),
+            Key::_0 | Key::KP_0 => self.zoom_to(1.0, None),
+            Key::space if !ctrl => {
+                // On a focused button, Space presses that button.
+                let on_button = self
+                    .dialog
+                    .root()
+                    .and_then(|r| r.focus())
+                    .is_some_and(|f| f.is::<gtk::Button>());
+                let player = self.player.borrow().clone();
+                match player {
+                    Some(p) if !on_button => p.play.emit_clicked(),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Zooms the photo, keeping the point `at` (by default the middle) where it is.
+    fn zoom_to(&self, zoom: f64, at: Option<(f64, f64)>) {
+        if self.stack.visible_child_name().as_deref() != Some("photo") {
+            return;
+        }
+        let (old, new) = (self.zoom.get(), clamp_zoom(zoom));
+        if old == new {
+            return;
+        }
+        self.zoom.set(new);
+        let (w, h) = (self.scroller.width() as f64, self.scroller.height() as f64);
+        let (x, y) = at.unwrap_or((w / 2.0, h / 2.0));
+        if new == 1.0 {
+            self.picture.set_size_request(-1, -1);
+            self.scroller.set_cursor_from_name(None);
+            return;
+        }
+        self.scroller.set_cursor_from_name(Some("move"));
+        self.picture
+            .set_size_request((w * new) as i32, (h * new) as i32);
+        // The new size applies at the next layout; tell the scrollbars now, so they can take
+        // the new position.
+        for (adj, view, at) in [
+            (self.scroller.hadjustment(), w, x),
+            (self.scroller.vadjustment(), h, y),
+        ] {
+            let value = keep_point(adj.value(), at, new / old);
+            adj.set_upper((view * new).floor());
+            adj.set_value(value);
+        }
+    }
+
+    /// A message on top of the photo, or in the window once the viewer is closed.
+    fn toast(&self, text: &str) {
+        if self.toasts.is_mapped() {
+            let t = ctx::plain_toast(text);
+            // The latest one counts: don't queue it behind the one before.
+            t.set_priority(adw::ToastPriority::High);
+            self.toasts.add_toast(t);
+        } else {
+            self.page.ctx.toast(text);
+        }
+    }
+
+    /// Scrolls the gallery to the photo that was open last.
+    fn show_in_grid(&self) {
+        let (Some(grid), Some((pos, _))) = (self.page.grid.upgrade(), self.neighbour(0)) else {
+            return;
+        };
+        // After the closing dialog has given the focus back to where it was.
+        glib::idle_add_local_once(move || {
+            if grid.model().is_some_and(|m| pos < m.n_items()) {
+                grid.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+            }
+        });
+    }
+
     /// Goes `by` photos forward or back from the one on screen.
     fn go(self: &Rc<Self>, by: i32) {
         let Some((pos, photo)) = self.neighbour(by) else {
@@ -912,13 +1092,18 @@ impl Viewer {
         self.turn.set(turn);
         self.file.take();
         self.player.take();
+        self.zoom.set(1.0);
+        self.picture.set_size_request(-1, -1);
+        self.scroller.set_cursor_from_name(None);
         self.copy.set_sensitive(false);
         self.open.set_sensitive(false);
         self.title.set_title(&photo.name);
+        let total = self.page.total.get().max(self.page.store.n_items().into());
         self.title.set_subtitle(&format!(
-            "{} · {}",
+            "{} · {} · {} of {total}",
             ctx::long_time(photo.date),
-            human_size(photo.size)
+            human_size(photo.size),
+            self.pos.get() + 1,
         ));
         if self.pos.get() + NEAR_END >= self.page.store.n_items() {
             load_more(&self.page);
@@ -933,7 +1118,14 @@ impl Viewer {
                 "media-playback-start-symbolic",
                 "Getting the Video…",
                 &format!("{} from your phone.", human_size(photo.size)),
-                true,
+                Some(
+                    gtk::Spinner::builder()
+                        .spinning(true)
+                        .width_request(32)
+                        .height_request(32)
+                        .build()
+                        .upcast(),
+                ),
             );
         } else {
             self.stack
@@ -964,7 +1156,7 @@ impl Viewer {
         });
     }
 
-    fn show_photo(&self, path: std::path::PathBuf) {
+    fn show_photo(self: &Rc<Self>, path: std::path::PathBuf) {
         let Some(texture) = load_upright(&path) else {
             self.failed(
                 "Couldn't Show the Photo",
@@ -990,7 +1182,7 @@ impl Viewer {
                     "media-playback-start-symbolic",
                     "Video Ready",
                     "Click Open to play it in your video player.",
-                    false,
+                    None,
                 );
             }
             return;
@@ -1007,26 +1199,30 @@ impl Viewer {
     }
 
     /// A photo that has its thumbnail on screen keeps it, and the reason shows as a toast.
-    fn failed(&self, title: &str, text: &str) {
+    fn failed(self: &Rc<Self>, title: &str, text: &str) {
         if self.stack.visible_child_name().as_deref() == Some("photo") {
-            self.page.ctx.toast(&format!("{title}: {text}"));
+            self.toast(&format!("{title}: {text}"));
         } else {
             let text = glib::markup_escape_text(text);
-            self.status("dialog-warning-symbolic", title, &text, false);
+            let retry = ctx::retry_button();
+            let weak = Rc::downgrade(self);
+            retry.connect_clicked(move |_| {
+                if let Some(v) = weak.upgrade() {
+                    v.show(true);
+                }
+            });
+            self.status(
+                "dialog-warning-symbolic",
+                title,
+                &text,
+                Some(retry.upcast()),
+            );
         }
     }
 
-    fn status(&self, icon: &str, title: &str, text: &str, busy: bool) {
+    fn status(&self, icon: &str, title: &str, text: &str, below: Option<gtk::Widget>) {
         let status = ctx::status_page(icon, title, text);
-        if busy {
-            status.set_child(Some(
-                &gtk::Spinner::builder()
-                    .spinning(true)
-                    .width_request(32)
-                    .height_request(32)
-                    .build(),
-            ));
-        }
+        status.set_child(below.as_ref());
         if let Some(old) = self.stack.child_by_name("status") {
             self.stack.remove(&old);
         }
@@ -1034,26 +1230,27 @@ impl Viewer {
         self.stack.set_visible_child_name("status");
     }
 
-    fn copy(&self) {
+    fn copy(self: &Rc<Self>) {
         let Some((path, texture)) = self.file.borrow().clone() else {
             return;
         };
         let ctx = self.page.ctx.clone();
         if let Some(t) = texture {
             ctx.window.clipboard().set_texture(&t);
-            ctx.toast("Photo copied");
+            self.toast("Photo copied");
             return;
         }
         let paths: Vec<String> = clean_names(&[self.photo.borrow().clone()], &[path], "clip")
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let v = self.clone();
         glib::spawn_future_local(async move {
             let Some(p) = ctx.proxy() else { return };
             let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
             match p.copy_files(&refs).await {
-                Ok(()) => ctx.toast("Video copied. Paste it anywhere"),
-                Err(e) => ctx.toast(&ctx::dbus_error(e).text()),
+                Ok(()) => v.toast("Video copied. Paste it anywhere"),
+                Err(e) => v.toast(&ctx::dbus_error(e).text()),
             }
         });
     }
@@ -1071,19 +1268,13 @@ impl Viewer {
         );
     }
 
-    fn save(&self) {
-        let (ctx, id) = (self.page.ctx.clone(), self.photo.borrow().id);
-        let dialog = self.dialog.downgrade();
+    fn save(self: &Rc<Self>) {
+        let (v, id) = (self.clone(), self.photo.borrow().id);
         glib::spawn_future_local(async move {
             let body = serde_json::json!({ "ids": [id] });
-            match ctx.request("photos.send", body).await {
-                Ok(_) => {
-                    ctx.toast("Saving to Downloads/Continuum…");
-                    if let Some(d) = dialog.upgrade() {
-                        d.close();
-                    }
-                }
-                Err(e) => ctx.toast(&e.text()),
+            match v.page.ctx.request("photos.send", body).await {
+                Ok(_) => v.toast("Saving to Downloads/Continuum…"),
+                Err(e) => v.toast(&e.text()),
             }
         });
     }
@@ -1425,5 +1616,16 @@ mod tests {
         assert_eq!(step(0, -1, 3), None);
         assert_eq!(step(2, 1, 3), None);
         assert_eq!(step(5, -1, 0), None);
+    }
+    #[test]
+    fn zoom_stays_in_range_and_keeps_the_point() {
+        assert_eq!(clamp_zoom(0.3), 1.0);
+        assert_eq!(clamp_zoom(1.01), 1.0);
+        assert_eq!(clamp_zoom(2.0), 2.0);
+        assert_eq!(clamp_zoom(100.0), MAX_ZOOM);
+        // The middle of a 100-wide view at 2x: 50 px in was 50, is now at 100.
+        assert_eq!(keep_point(0.0, 50.0, 2.0), 50.0);
+        assert_eq!(keep_point(50.0, 50.0, 0.5), 0.0);
+        assert_eq!(keep_point(0.0, 50.0, 0.5), 0.0);
     }
 }

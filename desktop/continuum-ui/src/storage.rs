@@ -184,6 +184,14 @@ fn open_folder(page: &Rc<Storage>, path: String) {
             }
             Err(e) => {
                 let status = ctx::error_page(&e, "Files");
+                let retry = ctx::retry_button();
+                let weak = Rc::downgrade(&page);
+                retry.connect_clicked(move |_| {
+                    if let Some(page) = weak.upgrade() {
+                        reload(&page, false);
+                    }
+                });
+                status.set_child(Some(&retry));
                 if let Some(old) = page.stack.child_by_name("status") {
                     page.stack.remove(&old);
                 }
