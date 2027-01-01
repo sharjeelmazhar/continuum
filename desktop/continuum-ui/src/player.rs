@@ -2,29 +2,80 @@
 //! own video player uses). Returns `None` when that sink isn't installed, so the caller can
 //! fall back to the user's video player.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+/// A double click in the gallery opens the video with its first click: the second one isn't
+/// meant to pause it.
+const IGNORE_CLICKS: Duration = Duration::from_millis(400);
+/// Further than this between press and release is a drag, not a click.
+const CLICK_MOVE: f64 = 8.0;
+/// While the slider is dragged, show a new picture at most this often.
+const SCRUB_EVERY: Duration = Duration::from_millis(90);
+
+pub enum Event {
+    /// It can't be played here (damaged, or no decoder for it on this computer).
+    Failed,
+    /// Double-clicked.
+    Fullscreen,
+    Muted(bool),
+}
+
+type Handler = Box<dyn Fn(Event)>;
+
 pub struct Player {
     pub widget: gtk::Box,
-    /// The play/pause button.
-    pub play: gtk::Button,
+    /// The video, with the controls on top in full screen.
+    area: gtk::Overlay,
+    controls: gtk::Box,
+    play: gtk::Button,
+    mute: gtk::Button,
+    seek: gtk::Scale,
+    time: gtk::Label,
+    /// Play or pause sign that shows for a moment after a click on the video.
+    flash: gtk::Revealer,
+    flash_icon: gtk::Image,
     playbin: gst::Element,
+    playing: Cell<bool>,
+    floating: Cell<bool>,
+    /// The mouse button is down on the slider.
+    dragging: Cell<bool>,
+    last_scrub: Cell<Option<Instant>>,
+    handler: RefCell<Option<Handler>>,
+    /// Keeps the screen on while playing.
+    awake: Cell<Option<u32>>,
+    watch: RefCell<Option<gst::bus::BusWatchGuard>>,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.stay_awake(false);
         let _ = self.playbin.set_state(gst::State::Null);
     }
 }
 
+fn app() -> Option<gtk::Application> {
+    gtk::gio::Application::default().and_downcast()
+}
+
+fn button(icon: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name(icon)
+        // Space stays play/pause after a click on it.
+        .focus_on_click(false)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build()
+}
+
 impl Player {
-    pub fn new(path: &Path) -> Option<Rc<Self>> {
+    pub fn new(path: &Path, muted: bool) -> Option<Rc<Self>> {
         gst::init().ok()?;
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .build()
@@ -42,11 +93,23 @@ impl Player {
             .hexpand(true)
             .vexpand(true)
             .build();
-        let play = gtk::Button::builder()
-            .icon_name("media-playback-pause-symbolic")
-            .tooltip_text("Pause")
-            .css_classes(["flat", "circular"])
+        let flash_icon = gtk::Image::builder()
+            .pixel_size(40)
+            .css_classes(["osd", "viewer-flash"])
             .build();
+        let flash = gtk::Revealer::builder()
+            .child(&flash_icon)
+            .transition_type(gtk::RevealerTransitionType::Crossfade)
+            .transition_duration(180)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .can_target(false)
+            .build();
+        let area = gtk::Overlay::builder().child(&picture).build();
+        area.add_overlay(&flash);
+
+        let play = button("media-playback-pause-symbolic");
+        let mute = button("audio-volume-high-symbolic");
         let seek = gtk::Scale::builder()
             .orientation(gtk::Orientation::Horizontal)
             .hexpand(true)
@@ -54,6 +117,7 @@ impl Player {
             .focus_on_click(false)
             .adjustment(&gtk::Adjustment::new(0.0, 0.0, 1.0, 1.0, 5.0, 0.0))
             .build();
+        seek.update_property(&[gtk::accessible::Property::Label("Position")]);
         let time = gtk::Label::builder()
             .label("0:00 / 0:00")
             .css_classes(["numeric", "dim-label"])
@@ -68,106 +132,324 @@ impl Player {
         controls.append(&play);
         controls.append(&seek);
         controls.append(&time);
+        controls.append(&mute);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        widget.append(&picture);
+        widget.append(&area);
         widget.append(&controls);
 
         let player = Rc::new(Self {
             widget,
-            play: play.clone(),
+            area,
+            controls,
+            play,
+            mute,
+            seek,
+            time,
+            flash,
+            flash_icon,
             playbin,
+            playing: Cell::new(false),
+            floating: Cell::new(false),
+            dragging: Cell::new(false),
+            last_scrub: Cell::new(None),
+            handler: RefCell::default(),
+            awake: Cell::new(None),
+            watch: RefCell::default(),
         });
-        let playing = Rc::new(Cell::new(true));
-        // Set while we move the slider ourselves, so it isn't taken as the user seeking.
-        let updating = Rc::new(Cell::new(false));
-        {
-            let (weak, playing) = (Rc::downgrade(&player), playing.clone());
-            play.connect_clicked(move |b| {
-                let Some(p) = weak.upgrade() else { return };
-                let now = !playing.get();
-                playing.set(now);
-                p.set_playing(now);
-                b.set_icon_name(if now {
-                    "media-playback-pause-symbolic"
-                } else {
-                    "media-playback-start-symbolic"
-                });
-                b.set_tooltip_text(Some(if now { "Pause" } else { "Play" }));
-            });
-        }
-        {
-            let (weak, updating) = (Rc::downgrade(&player), updating.clone());
-            seek.connect_value_changed(move |s| {
-                if updating.get() {
-                    return;
-                }
-                if let Some(p) = weak.upgrade() {
-                    let to = gst::ClockTime::from_mseconds((s.value() * 1000.0) as u64);
-                    let _ = p
-                        .playbin
-                        .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT, to);
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(&player);
-            glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                let Some(p) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                let pos = p.playbin.query_position::<gst::ClockTime>();
-                let dur = p.playbin.query_duration::<gst::ClockTime>();
-                if let (Some(pos), Some(dur)) = (pos, dur) {
-                    updating.set(true);
-                    seek.adjustment().set_upper(dur.seconds_f64().max(1.0));
-                    seek.set_value(pos.seconds_f64());
-                    updating.set(false);
-                    time.set_label(&format!("{} / {}", clock(pos), clock(dur)));
-                }
-                glib::ControlFlow::Continue
-            });
-        }
-        // At the end, go back to the start, paused, like Photos apps do.
-        if let Some(bus) = player.playbin.bus() {
-            let weak = Rc::downgrade(&player);
-            let watch = bus.add_watch_local(move |_, msg| {
-                let Some(p) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                if let gst::MessageView::Eos(_) = msg.view() {
-                    playing.set(false);
-                    p.set_playing(false);
-                    let _ = p
-                        .playbin
-                        .seek_simple(gst::SeekFlags::FLUSH, gst::ClockTime::ZERO);
-                    play.set_icon_name("media-playback-start-symbolic");
-                    play.set_tooltip_text(Some("Play"));
-                }
-                glib::ControlFlow::Continue
-            });
-            // The watch lives as long as the widget.
-            if let Ok(guard) = watch {
-                let keep = std::cell::RefCell::new(Some(guard));
-                player.widget.connect_destroy(move |_| {
-                    keep.take();
-                });
-            }
-        }
+        player.wire(&picture);
+        player.set_muted(muted);
         player.set_playing(true);
         Some(player)
     }
 
+    /// `f` hears what the viewer has to react to.
+    pub fn connect(&self, f: impl Fn(Event) + 'static) {
+        self.handler.replace(Some(Box::new(f)));
+    }
+
+    fn tell(&self, e: Event) {
+        if let Some(f) = self.handler.borrow().as_ref() {
+            f(e);
+        }
+    }
+
+    fn wire(self: &Rc<Self>, picture: &gtk::Picture) {
+        let weak = Rc::downgrade(self);
+        self.play.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.toggle();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.mute.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.toggle_mute();
+            }
+        });
+
+        // A click on the video plays or pauses, a double click is for full screen (its two
+        // clicks cancel each other out).
+        let click = gtk::GestureClick::builder().button(1).build();
+        let at = Rc::new(Cell::new((0.0, 0.0)));
+        let press = at.clone();
+        click.connect_pressed(move |_, _, x, y| press.set((x, y)));
+        let (weak, opened) = (Rc::downgrade(self), Instant::now());
+        click.connect_released(move |_, n, x, y| {
+            let (px, py) = at.get();
+            let moved = (px - x).abs() + (py - y).abs() > CLICK_MOVE;
+            let Some(p) = weak.upgrade().filter(|_| !moved) else {
+                return;
+            };
+            if opened.elapsed() < IGNORE_CLICKS {
+                return;
+            }
+            p.toggle();
+            p.show_flash();
+            if n == 2 {
+                p.tell(Event::Fullscreen);
+            }
+        });
+        picture.add_controller(click);
+
+        // The slider. Watched from the outside: its own gesture keeps the events for itself.
+        let buttons = gtk::EventControllerLegacy::new();
+        buttons.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        buttons.connect_event(move |_, e| {
+            let Some(p) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            match e.event_type() {
+                gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => {
+                    p.dragging.set(true);
+                }
+                gtk::gdk::EventType::ButtonRelease
+                | gtk::gdk::EventType::TouchEnd
+                | gtk::gdk::EventType::TouchCancel
+                    if p.dragging.replace(false) =>
+                {
+                    p.seek_to(p.seek.value(), true);
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        self.seek.add_controller(buttons);
+        let weak = Rc::downgrade(self);
+        // Only for changes by the user, not for ours as the video plays.
+        self.seek.connect_change_value(move |s, _, value| {
+            if let Some(p) = weak.upgrade() {
+                let adj = s.adjustment();
+                let value = value.clamp(adj.lower(), adj.upper());
+                if !p.dragging.get() {
+                    p.seek_to(value, true);
+                } else if p
+                    .last_scrub
+                    .get()
+                    .is_none_or(|t| t.elapsed() >= SCRUB_EVERY)
+                {
+                    p.last_scrub.set(Some(Instant::now()));
+                    p.seek_to(value, false);
+                }
+                p.show_time(value, adj.upper());
+            }
+            glib::Propagation::Proceed
+        });
+
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(p) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if let (Some(pos), Some(dur), false) = (p.position(), p.duration(), p.dragging.get()) {
+                p.seek.adjustment().set_upper(dur.max(0.1));
+                p.seek.set_value(pos);
+                p.show_time(pos, dur);
+            }
+            glib::ControlFlow::Continue
+        });
+
+        if let Some(bus) = self.playbin.bus() {
+            let weak = Rc::downgrade(self);
+            let watch = bus.add_watch_local(move |_, msg| {
+                let Some(p) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                match msg.view() {
+                    // At the end, go back to the start, paused, like Photos apps do.
+                    gst::MessageView::Eos(_) if !p.dragging.get() => {
+                        p.set_playing(false);
+                        p.seek_to(0.0, true);
+                    }
+                    gst::MessageView::Error(_) => p.give_up(),
+                    gst::MessageView::Element(e) if e.structure().is_some_and(no_decoder) => {
+                        p.give_up();
+                    }
+                    _ => {}
+                }
+                glib::ControlFlow::Continue
+            });
+            self.watch.replace(watch.ok());
+        }
+    }
+
+    fn give_up(&self) {
+        self.set_playing(false);
+        self.tell(Event::Failed);
+    }
+
+    pub fn toggle(&self) {
+        self.set_playing(!self.playing.get());
+    }
+
     pub fn set_playing(&self, on: bool) {
+        self.playing.set(on);
         let _ = self.playbin.set_state(if on {
             gst::State::Playing
         } else {
             gst::State::Paused
         });
+        let (icon, name) = if on {
+            ("media-playback-pause-symbolic", "Pause")
+        } else {
+            ("media-playback-start-symbolic", "Play")
+        };
+        self.play.set_icon_name(icon);
+        self.play.set_tooltip_text(Some(&format!("{name} (Space)")));
+        self.stay_awake(on);
+    }
+
+    pub fn toggle_mute(&self) {
+        let on = !self.playbin.property::<bool>("mute");
+        self.set_muted(on);
+        self.tell(Event::Muted(on));
+    }
+
+    fn set_muted(&self, on: bool) {
+        self.playbin.set_property("mute", on);
+        let (icon, name) = if on {
+            ("audio-volume-muted-symbolic", "Unmute")
+        } else {
+            ("audio-volume-high-symbolic", "Mute")
+        };
+        self.mute.set_icon_name(icon);
+        self.mute.set_tooltip_text(Some(&format!("{name} (M)")));
+    }
+
+    /// Jumps `by` seconds forward or back.
+    pub fn skip(&self, by: f64) {
+        if let (Some(pos), Some(dur)) = (self.position(), self.duration()) {
+            let to = (pos + by).clamp(0.0, dur);
+            self.seek_to(to, true);
+            self.seek.set_value(to);
+            self.show_time(to, dur);
+        }
+    }
+
+    /// `exact`: that very moment; otherwise the nearest one that shows quickly.
+    fn seek_to(&self, secs: f64, exact: bool) {
+        let how = if exact {
+            gst::SeekFlags::ACCURATE
+        } else {
+            gst::SeekFlags::KEY_UNIT
+        };
+        let to = gst::ClockTime::from_mseconds((secs.max(0.0) * 1000.0) as u64);
+        let _ = self.playbin.seek_simple(gst::SeekFlags::FLUSH | how, to);
+    }
+
+    fn position(&self) -> Option<f64> {
+        let t = self.playbin.query_position::<gst::ClockTime>()?;
+        Some(t.seconds_f64())
+    }
+
+    fn duration(&self) -> Option<f64> {
+        let t = self.playbin.query_duration::<gst::ClockTime>()?;
+        Some(t.seconds_f64())
+    }
+
+    fn show_time(&self, pos: f64, dur: f64) {
+        let text = format!("{} / {}", clock(pos), clock(dur));
+        if self.time.label() != text {
+            self.time.set_label(&text);
+            self.seek
+                .update_property(&[gtk::accessible::Property::ValueText(&text)]);
+        }
+    }
+
+    fn show_flash(self: &Rc<Self>) {
+        self.flash_icon.set_icon_name(Some(if self.playing.get() {
+            "media-playback-start-symbolic"
+        } else {
+            "media-playback-pause-symbolic"
+        }));
+        self.flash.set_reveal_child(true);
+        let weak = self.flash.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(450), move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_reveal_child(false);
+            }
+        });
+    }
+
+    /// Full screen: the controls lie on top of the video, so they can hide.
+    pub fn set_floating(&self, on: bool) {
+        if self.floating.replace(on) == on {
+            return;
+        }
+        if on {
+            self.widget.remove(&self.controls);
+            self.controls.add_css_class("osd");
+            self.controls.add_css_class("viewer-controls");
+            self.controls.set_valign(gtk::Align::End);
+            self.area.add_overlay(&self.controls);
+        } else {
+            self.area.remove_overlay(&self.controls);
+            self.controls.remove_css_class("osd");
+            self.controls.remove_css_class("viewer-controls");
+            self.controls.set_valign(gtk::Align::Fill);
+            self.widget.append(&self.controls);
+            self.controls.set_visible(true);
+        }
+    }
+
+    /// Shows or hides the controls where they lie on the video.
+    pub fn show_controls(&self, on: bool) {
+        if self.floating.get() {
+            self.controls
+                .set_visible(on || !self.playing.get() || self.dragging.get());
+        }
+    }
+
+    fn stay_awake(&self, on: bool) {
+        let Some(app) = app() else { return };
+        match (on, self.awake.take()) {
+            (true, None) => {
+                let window = app.active_window();
+                let id = app.inhibit(
+                    window.as_ref(),
+                    gtk::ApplicationInhibitFlags::IDLE,
+                    Some("Playing a video"),
+                );
+                self.awake.set((id != 0).then_some(id));
+            }
+            (true, had) => self.awake.set(had),
+            (false, Some(id)) => app.uninhibit(id),
+            (false, None) => {}
+        }
     }
 }
 
-fn clock(t: gst::ClockTime) -> String {
-    let s = t.seconds();
+/// GStreamer says it has nothing to decode the picture with. It would go on with the sound only.
+fn no_decoder(s: &gst::StructureRef) -> bool {
+    s.name() == "missing-plugin"
+        && s.get::<gst::Caps>("detail").is_ok_and(|c| {
+            c.structure(0)
+                .is_some_and(|s| s.name().starts_with("video/"))
+        })
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
@@ -181,8 +463,22 @@ mod tests {
 
     #[test]
     fn clock_format() {
-        assert_eq!(clock(gst::ClockTime::from_seconds(4)), "0:04");
-        assert_eq!(clock(gst::ClockTime::from_seconds(125)), "2:05");
-        assert_eq!(clock(gst::ClockTime::from_seconds(3725)), "1:02:05");
+        assert_eq!(clock(4.9), "0:04");
+        assert_eq!(clock(125.0), "2:05");
+        assert_eq!(clock(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn only_a_missing_picture_decoder_stops_the_video() {
+        gst::init().unwrap();
+        let missing = |caps: &str| {
+            gst::Structure::builder("missing-plugin")
+                .field("type", "decoder")
+                .field("detail", gst::Caps::new_empty_simple(caps))
+                .build()
+        };
+        assert!(no_decoder(&missing("video/x-h265")));
+        assert!(!no_decoder(&missing("audio/mpeg")));
+        assert!(!no_decoder(&gst::Structure::new_empty("other")));
     }
 }

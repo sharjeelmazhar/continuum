@@ -83,6 +83,8 @@ pub struct Photos {
     /// Thumbnails the viewer needs next; they go before the grid's.
     wanted: RefCell<Vec<i64>>,
     viewer: RefCell<std::rc::Weak<Viewer>>,
+    /// Videos play without sound until it is turned on again.
+    muted: Cell<bool>,
     requested: RefCell<HashSet<i64>>,
     fetching: Cell<bool>,
     device: RefCell<String>,
@@ -117,6 +119,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         queue: RefCell::default(),
         wanted: RefCell::default(),
         viewer: RefCell::default(),
+        muted: Cell::new(false),
         requested: RefCell::default(),
         fetching: Cell::new(false),
         device: RefCell::default(),
@@ -647,6 +650,10 @@ fn human_size(bytes: u64) -> String {
 const ARROWS_MS: u64 = 2000;
 /// Flicking through photos with a held arrow key only downloads the one it stops on.
 const SETTLE_MS: u64 = 200;
+/// How often the progress of a download is refreshed.
+const PROGRESS_MS: u64 = 400;
+/// J and L jump this many seconds in a video.
+const SKIP_SECS: f64 = 10.0;
 /// Ask for more of the gallery when the viewer gets this close to the end of the list.
 const NEAR_END: u32 = 20;
 const MAX_ZOOM: f64 = 8.0;
@@ -659,6 +666,10 @@ const CLICK_ZOOM: f64 = 2.5;
 struct Viewer {
     page: Rc<Photos>,
     dialog: adw::Dialog,
+    view: adw::ToolbarView,
+    /// Full screen: everything below the header moves into this window.
+    full: RefCell<Option<gtk::Window>>,
+    leave_full: gtk::Button,
     title: adw::WindowTitle,
     /// "loading", "photo", and, made when needed, "status" and "player".
     stack: gtk::Stack,
@@ -671,7 +682,8 @@ struct Viewer {
     open: gtk::Button,
     prev: gtk::Button,
     next: gtk::Button,
-    arrows: [gtk::Revealer; 2],
+    /// Previous, next and, in full screen, the button to leave it.
+    arrows: [gtk::Revealer; 3],
     hide_arrows: RefCell<Option<glib::SourceId>>,
     /// Where the mouse was last: GTK also reports "motion" when only the content changed.
     mouse: Cell<Option<(f64, f64)>>,
@@ -682,6 +694,14 @@ struct Viewer {
     /// The downloaded file (and, for photos, the picture) for Copy and Open.
     file: RefCell<Option<(std::path::PathBuf, Option<gdk::Texture>)>>,
     player: RefCell<Option<Rc<crate::player::Player>>>,
+    /// Waiting for the phone. What to say until something arrives, if not the usual.
+    loading: Cell<bool>,
+    waiting: Cell<Option<&'static str>>,
+    /// Progress of a photo, on top of its small picture.
+    progress: gtk::Revealer,
+    card: crate::loading::Card,
+    /// Says that the photo on screen couldn't be loaded, with Try Again.
+    problem: RefCell<Option<adw::Toast>>,
 }
 
 fn is_video(p: &Photo) -> bool {
@@ -718,18 +738,29 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
     let scroller = gtk::ScrolledWindow::builder().child(&picture).build();
     stack.add_named(&scroller, Some("photo"));
 
+    // Not focused by a click: Space stays play/pause.
     let copy = gtk::Button::builder()
         .icon_name("edit-copy-symbolic")
-        .tooltip_text("Copy")
+        .tooltip_text("Copy (Ctrl+C)")
+        .focus_on_click(false)
         .build();
     let save = gtk::Button::builder()
         .icon_name("folder-download-symbolic")
-        .tooltip_text("Save to Downloads")
+        .tooltip_text("Save to Downloads (Ctrl+S)")
+        .focus_on_click(false)
         .build();
     let open = gtk::Button::builder()
         .label("Open")
+        .tooltip_text("Open in another app (Ctrl+O)")
+        .focus_on_click(false)
         .css_classes(["suggested-action"])
         .build();
+    let enter_full = gtk::Button::builder()
+        .icon_name("view-fullscreen-symbolic")
+        .tooltip_text("Full Screen (F)")
+        .focus_on_click(false)
+        .build();
+    header.pack_start(&enter_full);
     header.pack_end(&open);
     header.pack_end(&save);
     header.pack_end(&copy);
@@ -761,6 +792,27 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
     let (prev, prev_r) = arrow("go-previous-symbolic", "Previous", gtk::Align::Start);
     let (next, next_r) = arrow("go-next-symbolic", "Next", gtk::Align::End);
 
+    let (leave_full, leave_r) = arrow(
+        "view-restore-symbolic",
+        "Leave Full Screen (Esc)",
+        gtk::Align::End,
+    );
+    leave_r.set_valign(gtk::Align::Start);
+    leave_r.set_margin_top(12);
+    leave_full.set_visible(false);
+
+    let card = crate::loading::Card::new();
+    card.widget.add_css_class("osd");
+    let progress = gtk::Revealer::builder()
+        .child(&card.widget)
+        .transition_type(gtk::RevealerTransitionType::Crossfade)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::End)
+        .margin_bottom(24)
+        .can_target(false)
+        .build();
+    overlay.add_overlay(&progress);
+
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
     // Messages show on top of the photo; the window's own would be behind this dialog.
@@ -777,6 +829,9 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
     let v = Rc::new(Viewer {
         page: page.clone(),
         dialog: dialog.clone(),
+        view: view.clone(),
+        full: RefCell::default(),
+        leave_full: leave_full.clone(),
         title,
         stack,
         picture,
@@ -787,7 +842,7 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         open: open.clone(),
         prev: prev.clone(),
         next: next.clone(),
-        arrows: [prev_r, next_r],
+        arrows: [prev_r, next_r, leave_r],
         hide_arrows: RefCell::default(),
         mouse: Cell::new(None),
         photo: RefCell::new(photo),
@@ -795,7 +850,20 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         turn: Cell::new(0),
         file: RefCell::default(),
         player: RefCell::default(),
+        loading: Cell::new(false),
+        waiting: Cell::new(None),
+        progress,
+        card,
+        problem: RefCell::default(),
     });
+    for button in [&enter_full, &leave_full] {
+        let weak = Rc::downgrade(&v);
+        button.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.toggle_full();
+            }
+        });
+    }
     page.viewer.replace(Rc::downgrade(&v));
     for (button, by) in [(&prev, -1), (&next, 1)] {
         let weak = Rc::downgrade(&v);
@@ -825,44 +893,8 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
             }
         });
     }
+    dialog.add_controller(v.keys());
     {
-        let keys = gtk::EventControllerKey::builder()
-            .propagation_phase(gtk::PropagationPhase::Capture)
-            .build();
-        let weak = Rc::downgrade(&v);
-        keys.connect_key_pressed(move |_, key, _, mods| {
-            if let Some(v) = weak.upgrade()
-                && v.shortcut(key, mods)
-            {
-                return glib::Propagation::Stop;
-            }
-            let by = match key {
-                gdk::Key::Left | gdk::Key::KP_Left => -1,
-                gdk::Key::Right | gdk::Key::KP_Right => 1,
-                _ => return glib::Propagation::Proceed,
-            };
-            let held = gdk::ModifierType::SHIFT_MASK
-                | gdk::ModifierType::CONTROL_MASK
-                | gdk::ModifierType::ALT_MASK
-                | gdk::ModifierType::SUPER_MASK;
-            let Some(v) = weak.upgrade().filter(|_| !mods.intersects(held)) else {
-                return glib::Propagation::Proceed;
-            };
-            // Tabbed to the video's time slider: there the arrows seek.
-            let on_slider = v
-                .dialog
-                .root()
-                .and_then(|r| r.focus())
-                .is_some_and(|f| f.is::<gtk::Scale>());
-            if on_slider {
-                return glib::Propagation::Proceed;
-            }
-            v.show_arrows(false);
-            v.go(by);
-            glib::Propagation::Stop
-        });
-        dialog.add_controller(keys);
-
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(&v);
         motion.connect_motion(move |_, x, y| {
@@ -941,6 +973,7 @@ fn open_viewer(page: &Rc<Photos>, pos: u32) {
         dialog.connect_closed(move |_| {
             if let Some(v) = keep.take() {
                 v.turn.set(v.turn.get() + 1);
+                v.set_full(false);
                 v.player.take();
                 v.page.ctx.stop_view();
                 if v.pos.get() != pos {
@@ -969,6 +1002,98 @@ fn keep_point(value: f64, at: f64, factor: f64) -> f64 {
 }
 
 impl Viewer {
+    /// Left/Right and the other shortcuts, for the dialog and the full-screen window.
+    fn keys(self: &Rc<Self>) -> gtk::EventControllerKey {
+        let keys = gtk::EventControllerKey::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if let Some(v) = weak.upgrade()
+                && v.shortcut(key, mods)
+            {
+                return glib::Propagation::Stop;
+            }
+            let by = match key {
+                gdk::Key::Left | gdk::Key::KP_Left => -1,
+                gdk::Key::Right | gdk::Key::KP_Right => 1,
+                _ => return glib::Propagation::Proceed,
+            };
+            let held = gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK;
+            let Some(v) = weak.upgrade().filter(|_| !mods.intersects(held)) else {
+                return glib::Propagation::Proceed;
+            };
+            // Tabbed to the video's time slider: there the arrows seek.
+            let on_slider = v.focused().is_some_and(|f| f.is::<gtk::Scale>());
+            if on_slider {
+                return glib::Propagation::Proceed;
+            }
+            v.show_arrows(false);
+            v.go(by);
+            glib::Propagation::Stop
+        });
+        keys
+    }
+
+    fn focused(&self) -> Option<gtk::Widget> {
+        self.stack.root().and_then(|r| r.focus())
+    }
+
+    fn toggle_full(self: &Rc<Self>) {
+        let on = self.full.borrow().is_none();
+        self.set_full(on);
+    }
+
+    /// Full screen shows only the photo or video; buttons and controls come with the mouse.
+    fn set_full(self: &Rc<Self>, on: bool) {
+        if on == self.full.borrow().is_some() {
+            return;
+        }
+        // The zoom is measured in the old size.
+        self.zoom_to(1.0, None);
+        if on {
+            let main = &self.page.ctx.window;
+            let w = gtk::Window::builder()
+                .transient_for(main)
+                .title(self.photo.borrow().name.as_str())
+                .css_classes(["viewer", "viewer-full"])
+                .build();
+            w.set_application(main.application().as_ref());
+            w.add_controller(self.keys());
+            let weak = Rc::downgrade(self);
+            w.connect_close_request(move |_| {
+                if let Some(v) = weak.upgrade() {
+                    v.set_full(false);
+                }
+                glib::Propagation::Stop
+            });
+            self.view.set_content(None::<&gtk::Widget>);
+            w.set_child(Some(&self.toasts));
+            w.fullscreen();
+            w.present();
+            self.full.replace(Some(w));
+        } else if let Some(w) = self.full.take() {
+            w.set_child(None::<&gtk::Widget>);
+            self.view.set_content(Some(&self.toasts));
+            w.destroy();
+            self.page.ctx.window.present();
+        }
+        self.leave_full.set_visible(on);
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.set_floating(on);
+        }
+        if let Some(o) = self.stack.parent() {
+            o.grab_focus();
+            if !on {
+                o.set_cursor_from_name(None);
+            }
+        }
+        self.show_arrows(true);
+    }
+
     /// Handles the viewer's shortcuts other than Left/Right; false if it isn't one.
     fn shortcut(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> bool {
         use gdk::Key;
@@ -976,7 +1101,8 @@ impl Viewer {
             return false;
         }
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-        match key {
+        let player = self.player.borrow().clone();
+        match key.to_lower() {
             Key::c if ctrl => self.copy(),
             Key::s if ctrl => self.save(),
             Key::o if ctrl => self.launch(),
@@ -987,16 +1113,25 @@ impl Viewer {
             Key::_0 | Key::KP_0 => self.zoom_to(1.0, None),
             Key::space if !ctrl => {
                 // On a focused button, Space presses that button.
-                let on_button = self
-                    .dialog
-                    .root()
-                    .and_then(|r| r.focus())
-                    .is_some_and(|f| f.is::<gtk::Button>());
-                let player = self.player.borrow().clone();
+                let on_button = self.focused().is_some_and(|f| f.is::<gtk::Button>());
                 match player {
-                    Some(p) if !on_button => p.play.emit_clicked(),
+                    Some(p) if !on_button => p.toggle(),
                     _ => return false,
                 }
+            }
+            Key::f if !ctrl => self.toggle_full(),
+            Key::F11 => self.toggle_full(),
+            Key::Escape if self.full.borrow().is_some() => self.set_full(false),
+            // The letters of YouTube's player.
+            Key::k | Key::j | Key::l | Key::m if !ctrl => {
+                let Some(p) = player else { return false };
+                match key.to_lower() {
+                    Key::k => p.toggle(),
+                    Key::j => p.skip(-SKIP_SECS),
+                    Key::l => p.skip(SKIP_SECS),
+                    _ => p.toggle_mute(),
+                }
+                self.show_arrows(true);
             }
             _ => return false,
         }
@@ -1099,19 +1234,31 @@ impl Viewer {
                 let Some(v) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                let hovered = [&v.prev, &v.next]
+                let hovered = [&v.prev, &v.next, &v.leave_full]
                     .iter()
                     .any(|b| b.state_flags().contains(gtk::StateFlags::PRELIGHT));
                 if hovered {
                     return glib::ControlFlow::Continue;
                 }
                 v.hide_arrows.take();
-                v.arrows.iter().for_each(|r| r.set_reveal_child(false));
+                v.reveal(false);
                 glib::ControlFlow::Break
             });
             self.hide_arrows.replace(Some(timer));
         }
+        self.reveal(on);
+    }
+
+    fn reveal(&self, on: bool) {
         self.arrows.iter().for_each(|r| r.set_reveal_child(on));
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.show_controls(on);
+        }
+        if self.full.borrow().is_some()
+            && let Some(o) = self.stack.parent()
+        {
+            o.set_cursor_from_name((!on).then_some("none"));
+        }
     }
 
     /// No Previous on the first photo, no Next on the last.
@@ -1128,6 +1275,13 @@ impl Viewer {
         self.turn.set(turn);
         self.file.take();
         self.player.take();
+        self.loading.set(true);
+        self.toasts.remove_css_class("above-controls");
+        self.waiting.set(None);
+        self.progress.set_reveal_child(false);
+        if let Some(t) = self.problem.take() {
+            t.dismiss();
+        }
         self.zoom.set(1.0);
         self.picture.set_size_request(-1, -1);
         self.scroller.set_cursor_from_name(None);
@@ -1149,21 +1303,24 @@ impl Viewer {
         let video = is_video(&photo);
         let thumb = self.page.thumb(photo.id);
         self.picture.set_paintable(thumb.as_ref());
-        if video {
-            self.status(
+        let card = if video {
+            let card = crate::loading::Card::new();
+            let page = self.status(
                 "media-playback-start-symbolic",
                 "Getting the Video…",
-                &format!("{} from your phone.", human_size(photo.size)),
-                Some(
-                    gtk::Spinner::builder()
-                        .spinning(true)
-                        .width_request(32)
-                        .height_request(32)
-                        .build()
-                        .upcast(),
-                ),
+                "",
+                Some(card.widget.clone().upcast()),
             );
+            // Which video it is, instead of the play sign.
+            if let Some(t) = &thumb {
+                page.set_paintable(Some(t));
+            }
+            card
         } else {
+            self.card.clone()
+        };
+        card.update(None, None);
+        if !video {
             self.stack
                 .set_visible_child_name(if thumb.is_some() { "photo" } else { "loading" });
         }
@@ -1174,6 +1331,7 @@ impl Viewer {
         // What the previous photo was still downloading would only slow this one down.
         self.page.ctx.stop_view();
         self.page.want_around(self.pos.get());
+        self.follow(photo.id, turn, card);
         let weak = Rc::downgrade(self);
         let ctx = self.page.ctx.clone();
         glib::spawn_future_local(async move {
@@ -1184,7 +1342,23 @@ impl Viewer {
                     return;
                 }
             }
-            let result = ctx.view_photo(photo.id).await;
+            let mut result = ctx.view_photo(photo.id).await;
+            // The Wi-Fi may have dropped for a moment: wait for the phone and ask once more.
+            if matches!(
+                result,
+                Err(ctx::ReqError::Offline | ctx::ReqError::Other(_))
+            ) {
+                let Some(v) = current() else { return };
+                v.waiting.set(Some("Reconnecting to your phone…"));
+                drop(v);
+                let back = ctx.wait_connected().await;
+                if current().is_none() {
+                    return;
+                }
+                if back {
+                    result = ctx.view_photo(photo.id).await;
+                }
+            }
             let Some(v) = current() else { return };
             match result {
                 Ok(path) if video => v.play(path, clicked),
@@ -1201,6 +1375,44 @@ impl Viewer {
                 Err(e) => v.failed("Couldn't Load the Photo", &e.text()),
             }
         });
+    }
+
+    /// Keeps the progress `card` up to date while the item of this `turn` is downloading.
+    fn follow(self: &Rc<Self>, id: i64, turn: u64, card: crate::loading::Card) {
+        let weak = Rc::downgrade(self);
+        let ctx = self.page.ctx.clone();
+        let key = format!("{id}-");
+        glib::spawn_future_local(async move {
+            let current = || {
+                weak.upgrade()
+                    .filter(|v| v.turn.get() == turn && v.loading.get())
+            };
+            loop {
+                glib::timeout_future(std::time::Duration::from_millis(PROGRESS_MS)).await;
+                if current().is_none() {
+                    return;
+                }
+                let (Some(proxy), Some(device)) = (ctx.proxy(), ctx.device()) else {
+                    continue;
+                };
+                let rows = crate::transfers::list_of(&proxy).await;
+                let Some(v) = current() else { return };
+                let row = rows
+                    .iter()
+                    .rev()
+                    .find(|r| r.key == key && r.device == device.id);
+                card.update(row, v.waiting.get());
+                // Only used for photos; most are here before it would show.
+                v.progress.set_reveal_child(
+                    !is_video(&v.photo.borrow()) && (row.is_some() || v.waiting.get().is_some()),
+                );
+            }
+        });
+    }
+
+    fn loaded(&self) {
+        self.loading.set(false);
+        self.progress.set_reveal_child(false);
     }
 
     /// The small picture of a photo that had none yet, until the real one is here.
@@ -1226,8 +1438,8 @@ impl Viewer {
         self.ready(path, Some(texture));
     }
 
-    fn play(&self, path: std::path::PathBuf, clicked: bool) {
-        let player = crate::player::Player::new(&path);
+    fn play(self: &Rc<Self>, path: std::path::PathBuf, clicked: bool) {
+        let player = crate::player::Player::new(&path, self.page.muted.get());
         self.ready(path, None);
         let Some(player) = player else {
             // No GStreamer GTK sink on this computer: use the video player.
@@ -1244,12 +1456,61 @@ impl Viewer {
             }
             return;
         };
+        let weak = Rc::downgrade(self);
+        let turn = self.turn.get();
+        player.connect(move |e| {
+            let Some(v) = weak.upgrade().filter(|v| v.turn.get() == turn) else {
+                return;
+            };
+            match e {
+                crate::player::Event::Muted(on) => v.page.muted.set(on),
+                crate::player::Event::Fullscreen => v.toggle_full(),
+                // Not from inside the player's own callback: this drops it.
+                crate::player::Event::Failed => {
+                    let weak = Rc::downgrade(&v);
+                    glib::idle_add_local_once(move || {
+                        if let Some(v) = weak.upgrade().filter(|v| v.turn.get() == turn) {
+                            v.cannot_play();
+                        }
+                    });
+                }
+            }
+        });
+        player.set_floating(self.full.borrow().is_some());
         self.stack.add_named(&player.widget, Some("player"));
         self.stack.set_visible_child_name("player");
+        self.toasts.add_css_class("above-controls");
         self.player.replace(Some(player));
     }
 
+    fn cannot_play(self: &Rc<Self>) {
+        if self.player.take().is_none() {
+            return;
+        }
+        let open = gtk::Button::builder()
+            .label("Open in Another App")
+            .halign(gtk::Align::Center)
+            .css_classes(["pill", "suggested-action"])
+            .build();
+        let weak = Rc::downgrade(self);
+        open.connect_clicked(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.launch();
+            }
+        });
+        self.status(
+            "dialog-warning-symbolic",
+            "Can't Play This Video Here",
+            "It may be damaged, or in a format this computer has no support for.",
+            Some(open.upcast()),
+        );
+        if let Some(old) = self.stack.child_by_name("player") {
+            self.stack.remove(&old);
+        }
+    }
+
     fn ready(&self, path: std::path::PathBuf, texture: Option<gdk::Texture>) {
+        self.loaded();
         self.file.replace(Some((path, texture)));
         self.copy.set_sensitive(true);
         self.open.set_sensitive(true);
@@ -1257,8 +1518,21 @@ impl Viewer {
 
     /// A photo that has its thumbnail on screen keeps it, and the reason shows as a toast.
     fn failed(self: &Rc<Self>, title: &str, text: &str) {
+        self.loaded();
         if self.stack.visible_child_name().as_deref() == Some("photo") {
-            self.toast(&format!("{title}: {text}"));
+            let t = ctx::plain_toast(&format!("{title}: {text}"));
+            t.set_button_label(Some("Try Again"));
+            t.set_timeout(0);
+            t.set_priority(adw::ToastPriority::High);
+            // Gone as soon as another photo is shown, so it is always about this one.
+            let weak = Rc::downgrade(self);
+            t.connect_button_clicked(move |_| {
+                if let Some(v) = weak.upgrade() {
+                    v.show(true);
+                }
+            });
+            self.toasts.add_toast(t.clone());
+            self.problem.replace(Some(t));
         } else {
             let text = glib::markup_escape_text(text);
             let retry = ctx::retry_button();
@@ -1277,7 +1551,13 @@ impl Viewer {
         }
     }
 
-    fn status(&self, icon: &str, title: &str, text: &str, below: Option<gtk::Widget>) {
+    fn status(
+        &self,
+        icon: &str,
+        title: &str,
+        text: &str,
+        below: Option<gtk::Widget>,
+    ) -> adw::StatusPage {
         let status = ctx::status_page(icon, title, text);
         status.set_child(below.as_ref());
         if let Some(old) = self.stack.child_by_name("status") {
@@ -1285,6 +1565,7 @@ impl Viewer {
         }
         self.stack.add_named(&status, Some("status"));
         self.stack.set_visible_child_name("status");
+        status
     }
 
     fn copy(self: &Rc<Self>) {
@@ -1313,21 +1594,41 @@ impl Viewer {
     }
 
     /// Opens the file in the computer's own app for it.
-    fn launch(&self) {
+    fn launch(self: &Rc<Self>) {
         let Some((path, _)) = self.file.borrow().clone() else {
             return;
         };
+        // Not two sounds at once.
+        if let Some(p) = self.player.borrow().as_ref() {
+            p.set_playing(false);
+        }
+        self.set_full(false);
         let file = gtk::gio::File::for_path(&path);
+        let v = self.clone();
         gtk::FileLauncher::new(Some(&file)).launch(
             Some(&self.page.ctx.window),
             gtk::gio::Cancellable::NONE,
-            |_| {},
+            move |r| {
+                if let Err(e) = r
+                    && !e.matches(gtk::DialogError::Dismissed)
+                    && !e.matches(gtk::DialogError::Cancelled)
+                {
+                    v.toast("No app on this computer could open it");
+                }
+            },
         );
     }
 
     fn save(self: &Rc<Self>) {
         let (v, id) = (self.clone(), self.photo.borrow().id);
+        // A video that is already here isn't downloaded again. (Photos are: the viewer's copy
+        // may have been converted.)
+        let here = is_video(&self.photo.borrow()) && self.file.borrow().is_some();
         glib::spawn_future_local(async move {
+            if here && v.page.ctx.save_viewed(id).await.is_ok() {
+                v.toast("Saved to Downloads/Continuum");
+                return;
+            }
             let body = serde_json::json!({ "ids": [id] });
             match v.page.ctx.request("photos.send", body).await {
                 Ok(_) => v.toast("Saving to Downloads/Continuum…"),

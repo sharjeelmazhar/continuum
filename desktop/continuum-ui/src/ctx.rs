@@ -102,7 +102,7 @@ impl Ctx {
     }
 
     /// Waits until the selected phone is connected (true), up to 15 s.
-    async fn wait_connected(&self) -> bool {
+    pub async fn wait_connected(&self) -> bool {
         let Some(id) = self.device().map(|d| d.id) else {
             return false;
         };
@@ -123,6 +123,17 @@ impl Ctx {
             return Err(ReqError::Offline);
         };
         p.view_photo(&d.id, photo)
+            .await
+            .map(PathBuf::from)
+            .map_err(dbus_error)
+    }
+
+    /// Puts a video the viewer already has into Downloads.
+    pub async fn save_viewed(&self, photo: i64) -> Result<PathBuf, ReqError> {
+        let (Some(p), Some(d)) = (self.proxy(), self.device()) else {
+            return Err(ReqError::Offline);
+        };
+        p.save_viewed(&d.id, photo)
             .await
             .map(PathBuf::from)
             .map_err(dbus_error)

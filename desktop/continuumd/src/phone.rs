@@ -296,7 +296,7 @@ fn step(
         std::fs::create_dir_all(&dest.dir).map_err(|e| e.to_string())?;
         let part_path = dest.dir.join(format!(".download-{req}.part"));
         let file = File::create(&part_path).map_err(|e| e.to_string())?;
-        let track = crate::activity::ACTIVITY.start(device, &r.name, false, r.size, 0);
+        let track = crate::activity::ACTIVITY.start_download(device, &r.name, &dest.prefix, r.size);
         *download = Some(Download {
             meta: r,
             file,
@@ -578,8 +578,15 @@ mod tests {
         let receiving = tokio::spawn(async move { receive_raw(*f, &mut computer).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!receiving.is_finished());
+        // The viewer finds its progress by the photo's id.
+        let moving = || {
+            let rows = crate::activity::ACTIVITY.list();
+            rows.iter().any(|r| r.key == "7-" && r.total == 5_000_000)
+        };
+        assert!(moving());
         drop(w);
         assert_eq!(receiving.await.unwrap().unwrap_err(), "cancelled");
+        assert!(!moving());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 

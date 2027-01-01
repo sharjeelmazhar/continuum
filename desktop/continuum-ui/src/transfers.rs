@@ -10,15 +10,22 @@ use serde::Deserialize;
 
 use crate::ctx::Ctx;
 
-#[derive(Debug, Deserialize)]
-struct Row {
-    name: String,
-    up: bool,
-    total: u64,
-    done: u64,
+#[derive(Debug, Default, Deserialize)]
+pub struct Row {
+    #[serde(default)]
+    pub device: String,
+    pub name: String,
+    /// Which download it is: `<photo id>-`, or empty.
+    #[serde(default)]
+    pub key: String,
+    pub up: bool,
+    pub total: u64,
+    pub done: u64,
+    #[serde(default)]
+    pub elapsed_ms: u64,
     /// Bytes per second over the last few seconds, measured by the daemon.
     #[serde(default)]
-    rate: u64,
+    pub rate: u64,
 }
 
 const POLL: Duration = Duration::from_millis(700);
@@ -56,18 +63,23 @@ pub fn button(ctx: &Rc<Ctx>) -> gtk::MenuButton {
         };
         let (label, list, up) = (label.clone(), list.clone(), up.clone());
         glib::spawn_future_local(async move {
-            let rows: Vec<Row> = proxy
-                .transfers()
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str(&j).ok())
-                .unwrap_or_default();
+            let rows = list_of(&proxy).await;
             up.set(mostly_up(&rows));
             show(&button, &label, &list, &rows);
         });
         glib::ControlFlow::Continue
     });
     button
+}
+
+/// What is moving right now.
+pub async fn list_of(proxy: &crate::daemon::DaemonProxy<'_>) -> Vec<Row> {
+    proxy
+        .transfers()
+        .await
+        .ok()
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default()
 }
 
 fn show(button: &gtk::MenuButton, label: &gtk::Label, list: &gtk::Box, rows: &[Row]) {
@@ -217,7 +229,7 @@ fn row(r: &Row) -> gtk::Widget {
     b.upcast()
 }
 
-fn percent(done: u64, total: u64) -> u64 {
+pub fn percent(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0).min(100)
 }
 
@@ -241,7 +253,7 @@ fn detail(r: &Row) -> String {
     s
 }
 
-fn time_left(secs: u64) -> String {
+pub fn time_left(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs} s"),
         60..=3599 => format!("{} min {} s", secs / 60, secs % 60),
@@ -268,7 +280,7 @@ mod tests {
             up,
             total,
             done,
-            rate: 0,
+            ..Row::default()
         }
     }
 

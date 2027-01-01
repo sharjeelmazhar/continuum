@@ -6,6 +6,7 @@ mod battery;
 mod ctx;
 mod daemon;
 mod dragfiles;
+mod loading;
 mod messages;
 mod mirror;
 mod models;

@@ -12,6 +12,7 @@ use serde::Serialize;
 struct Entry {
     device: String,
     name: String,
+    key: String,
     up: bool,
     total: u64,
     done: Arc<AtomicU64>,
@@ -102,6 +103,8 @@ impl Drop for Handle {
 pub struct Row {
     pub device: String,
     pub name: String,
+    /// Which download it is (for photos and videos `<id>-`); empty for other transfers.
+    pub key: String,
     /// true: computer to phone.
     pub up: bool,
     pub total: u64,
@@ -118,6 +121,23 @@ impl Activities {
 
     /// Starts tracking; `done` is where it begins (resumed transfers start part-way).
     pub fn start(&self, device: &str, name: &str, up: bool, total: u64, done: u64) -> Handle {
+        self.track(device, name, "", up, total, done)
+    }
+
+    /// A download, known by `key` (see [`Row::key`]).
+    pub fn start_download(&self, device: &str, name: &str, key: &str, total: u64) -> Handle {
+        self.track(device, name, key, false, total, 0)
+    }
+
+    fn track(
+        &self,
+        device: &str,
+        name: &str,
+        key: &str,
+        up: bool,
+        total: u64,
+        done: u64,
+    ) -> Handle {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let counter = Arc::new(AtomicU64::new(done));
         let now = Instant::now();
@@ -126,6 +146,7 @@ impl Activities {
             Entry {
                 device: device.to_owned(),
                 name: name.to_owned(),
+                key: key.to_owned(),
                 up,
                 total,
                 done: counter.clone(),
@@ -148,6 +169,7 @@ impl Activities {
                     Row {
                         device: e.device.clone(),
                         name: e.name.clone(),
+                        key: e.key.clone(),
                         up: e.up,
                         total: e.total,
                         done,
@@ -187,6 +209,14 @@ mod tests {
         assert_eq!((row.done, row.total, row.up), (50, 100, true));
         drop(h);
         assert!(ACTIVITY.list().iter().all(|r| r.device != "d1"));
+    }
+
+    #[test]
+    fn downloads_are_found_by_key() {
+        let _h = ACTIVITY.start_download("d2", "a.mp4", "42-", 100);
+        let rows = ACTIVITY.list();
+        let row = rows.iter().find(|r| r.device == "d2").unwrap();
+        assert_eq!((row.key.as_str(), row.up, row.done), ("42-", false, 0));
     }
 
     fn ms(n: u64) -> Duration {

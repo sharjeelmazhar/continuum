@@ -215,3 +215,35 @@ window.mirror-window.background {
   min-width: 44px;
   min-height: 44px;
 }
+
+/* Progress of a download in the viewer; "osd" when it lies on a photo. */
+.viewer-progress progressbar > trough,
+.viewer-progress progressbar > trough > progress {
+  min-height: 6px;
+  border-radius: 3px;
+}
+
+.viewer-progress.osd {
+  padding: 14px 18px;
+  border-radius: 14px;
+}
+
+.viewer-flash {
+  padding: 20px;
+  border-radius: 999px;
+}
+
+.viewer-full {
+  background: black;
+  color: white;
+}
+
+.viewer-controls {
+  padding: 6px 12px;
+  border-radius: 14px;
+}
+
+/* Messages don't cover the video's slider. */
+.above-controls toast {
+  margin-bottom: 72px;
+}

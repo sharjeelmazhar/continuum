@@ -232,6 +232,23 @@ impl Api {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    /// Saves a video or photo that was already downloaded to the download folder, as it is there
+    /// (never overwriting). Returns where.
+    async fn save_viewed(&self, id: &str, photo: i64) -> zbus::fdo::Result<String> {
+        let dest = photo_dest(id, photo);
+        let from = cached(&dest.dir, &dest.prefix)
+            .ok_or_else(|| zbus::fdo::Error::Failed("it isn't on this computer any more".into()))?;
+        let dir = self.daemon.transfers.dir().to_owned();
+        self.on_tokio(async move {
+            tokio::task::spawn_blocking(move || save_copy(from.as_ref(), &dest.prefix, &dir))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|p| p.to_string_lossy().into_owned())
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
     /// The viewer closed or moved on: gives up what it was downloading.
     fn stop_view(&self, id: &str) {
         self.daemon.stop_view(id);
@@ -388,7 +405,7 @@ impl Api {
         self.daemon.model(id)
     }
 
-    /// Transfers in progress as JSON: `[{device, name, up, total, done, elapsed_ms}]`.
+    /// Transfers in progress as JSON: `[{device, name, key, up, total, done, elapsed_ms, rate}]`.
     fn transfers(&self) -> String {
         serde_json::to_string(&crate::activity::ACTIVITY.list()).unwrap_or_else(|_| "[]".into())
     }
@@ -528,6 +545,32 @@ pub(crate) fn photo_dest(id: &str, photo: i64) -> Destination {
     }
 }
 
+/// Copies a cached file into `dir` under its own name (without the cache's `prefix`). Under a
+/// temporary name until it is complete.
+fn save_copy(
+    from: &std::path::Path,
+    prefix: &str,
+    dir: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let name = from
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = name.strip_prefix(prefix).unwrap_or(&name);
+    std::fs::create_dir_all(dir)?;
+    let part = dir.join(format!(".{}{name}.part", std::process::id()));
+    let done = std::fs::copy(from, &part).and_then(|_| {
+        let target = dir.join(continuum_proto::filename::unique(name, |n| {
+            dir.join(n).exists()
+        }));
+        std::fs::rename(&part, &target).map(|()| target)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
 /// A file already in the cache; finding it counts as using it.
 pub(crate) fn cached(dir: &std::path::Path, prefix: &str) -> Option<String> {
     let hit = std::fs::read_dir(dir)
@@ -540,4 +583,27 @@ pub(crate) fn cached(dir: &std::path::Path, prefix: &str) -> Option<String> {
         .map(|e| e.path())?;
     crate::cache::touch(&hit);
     Some(hit.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_the_name_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("42-VID_1.mp4");
+        std::fs::write(&from, b"video").unwrap();
+        let to = dir.path().join("Downloads/Continuum");
+        let a = save_copy(&from, "42-", &to).unwrap();
+        let b = save_copy(&from, "42-", &to).unwrap();
+        assert_eq!(a, to.join("VID_1.mp4"));
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&b).unwrap(), b"video");
+        // Nothing half-finished, and the cached one is still there.
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
+        assert!(from.exists());
+        assert!(save_copy(&dir.path().join("42-gone.mp4"), "42-", &to).is_err());
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 2);
+    }
 }
