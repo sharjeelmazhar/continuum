@@ -3,7 +3,7 @@
 > Read this first in every session. Update it before ending a session.
 
 ## Current
-- **Milestone:** v0.5.20 (1 January 2027): viewer downloads only what you stop on (`ViewPhoto`/`StopView`), newest 25 photos preloaded, cache limits (`continuumd/src/cache.rs`: 500 MB originals, 150 MB thumbnails), SIM shown and chosen in Messages. Before that v0.5.14 (6 December 2026): Messages in step with the phone (chats deleted,
+- **Milestone:** v0.5.21 (2 January 2027): viewer shows download progress (`continuum-ui/src/loading.rs`, matched by `key` in `Transfers`), retries once after a lost connection, video player with click/Space/K pause, J/L skip, mute, full screen, exact seeking, message for unplayable videos, `SaveViewed`. Left for later: resuming viewer downloads (needs an offset in the protocol), volume slider. Before that v0.5.20 (1 January 2027): viewer downloads only what you stop on (`ViewPhoto`/`StopView`), newest 25 photos preloaded, cache limits (`continuumd/src/cache.rs`: 500 MB originals, 150 MB thumbnails), SIM shown and chosen in Messages. Before that v0.5.14 (6 December 2026): Messages in step with the phone (chats deleted,
   archived or trashed on the phone disappear on the computer; a gone open chat closes; no auto-jump
   to another chat on reloads), small compose icon, new message by name or number. Before that
   v0.5.13 (27 November 2026): cleared transfer notifications come back (one, while
