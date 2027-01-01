@@ -799,3 +799,76 @@ async fn eventually_within(limit: Duration, mut check: impl FnMut() -> bool) {
     }
     panic!("condition not reached");
 }
+
+/// The phone's side of one raw download: answers the next `files.fetch` with `size` bytes from
+/// where the desktop has them already, and opens the data connection. Returns that and `from`.
+async fn answer_fetch(id: &Identity, d: &Desktop, p: &mut Phone, size: usize) -> (Phone, usize) {
+    let ask = loop {
+        let msg = p.recv().await.expect("files.fetch");
+        if msg.kind == "files.fetch" {
+            break msg.body;
+        }
+    };
+    let from = ask.get("from").and_then(|f| f.as_u64()).unwrap_or(0);
+    p.send(Message {
+        kind: "files.fetch.reply".into(),
+        body: serde_json::json!({
+            "req": ask["req"], "name": "big.bin", "size": size,
+            "parts": size.div_ceil(512 * 1024), "raw": true, "from": from,
+        }),
+    })
+    .await;
+    let data = data_conn(id, d, ask["token"].as_str().unwrap()).await;
+    (data, from as usize)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_download_is_noticed_and_goes_on_even_if_the_file_changed() {
+    let d = desktop().await;
+    let (id, _old) = paired_phone(&d).await;
+    let caps = [m::CAP_FILES, m::CAP_FETCH_RAW];
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = || {
+        let (daemon, device) = (d.daemon.clone(), id.device_id());
+        let dest = continuumd::phone::Destination {
+            dir: dir.path().to_owned(),
+            prefix: String::new(),
+        };
+        let body = serde_json::json!({ "path": "big.bin" });
+        tokio::spawn(async move { daemon.fetch(&device, "files.fetch", body, dest).await })
+    };
+    let (old, new) = (data_of(3_000_000, 1), data_of(3_000_000, 2));
+
+    // The phone's main connection ends and the data connection goes silent without closing.
+    let mut p = Phone::connect(&id, &d).await;
+    p.hello_caps(&id, &caps).await;
+    let job = fetch();
+    let (mut data, from) = answer_fetch(&id, &d, &mut p, old.len()).await;
+    assert_eq!(from, 0);
+    data.stream.write_all(&old[..2_000_000]).await.unwrap();
+    data.stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(p);
+    let got = tokio::time::timeout(Duration::from_secs(12), job)
+        .await
+        .expect("noticed soon")
+        .unwrap();
+    assert_eq!(got.unwrap_err(), "the phone disconnected");
+    drop(data);
+
+    // Back again, but the file is another one of the same size: found out, then all of it.
+    let mut p = Phone::connect(&id, &d).await;
+    p.hello_caps(&id, &caps).await;
+    eventually(|| std::fs::read_dir(dir.path()).unwrap().count() == 1).await;
+    let job = fetch();
+    for expected in [2_000_000, 0] {
+        let (mut data, from) = answer_fetch(&id, &d, &mut p, new.len()).await;
+        assert_eq!(from, expected);
+        data.stream.write_all(&new[from..]).await.unwrap();
+        data.stream.write_all(&sha(&new)).await.unwrap();
+        data.stream.flush().await.unwrap();
+    }
+    let path = job.await.unwrap().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), new);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

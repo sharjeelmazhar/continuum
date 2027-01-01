@@ -125,8 +125,15 @@ impl Activities {
     }
 
     /// A download, known by `key` (see [`Row::key`]).
-    pub fn start_download(&self, device: &str, name: &str, key: &str, total: u64) -> Handle {
-        self.track(device, name, key, false, total, 0)
+    pub fn start_download(
+        &self,
+        device: &str,
+        name: &str,
+        key: &str,
+        total: u64,
+        done: u64,
+    ) -> Handle {
+        self.track(device, name, key, false, total, done)
     }
 
     fn track(
@@ -213,7 +220,7 @@ mod tests {
 
     #[test]
     fn downloads_are_found_by_key() {
-        let _h = ACTIVITY.start_download("d2", "a.mp4", "42-", 100);
+        let _h = ACTIVITY.start_download("d2", "a.mp4", "42-", 100, 0);
         let rows = ACTIVITY.list();
         let row = rows.iter().find(|r| r.device == "d2").unwrap();
         assert_eq!((row.key.as_str(), row.up, row.done), ("42-", false, 0));

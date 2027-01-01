@@ -10,9 +10,12 @@ const ORIGINALS_MAX: u64 = 500 << 20;
 const THUMBS_MAX: u64 = 150 << 20;
 /// Something used this recently may still be open: it stays even over the limit.
 const IN_USE: Duration = Duration::from_secs(10 * 60);
-/// A download that stopped (power cut) is given up after this.
-const PART_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Downloads that stopped, kept to go on with later. They don't count as originals, or a big
+/// video could never be resumed: the latest always stays, older ones up to this much in total.
+const LEFTOVERS_MAX: u64 = 1 << 30;
+/// And none longer than this.
+const PART_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
 struct Entry {
     path: PathBuf,
@@ -52,16 +55,19 @@ fn limit(dirs: &[PathBuf], max: u64) -> u64 {
         files(d, &mut all);
     }
     all.sort_by_key(|e| e.age);
-    let (mut kept, mut freed) = (0u64, 0u64);
+    let (mut kept, mut freed, mut leftovers) = (0u64, 0u64, 0u64);
     for e in all {
-        let part = e.path.extension().is_some_and(|x| x == "part");
-        let stay = if part {
-            e.age < PART_MAX_AGE
+        let name = e.path.file_name().unwrap_or_default().to_string_lossy();
+        let leftover = name.starts_with(".resume.") && name.ends_with(".part");
+        let (sum, stay) = if leftover {
+            let fits = leftovers == 0 || leftovers.saturating_add(e.size) <= LEFTOVERS_MAX;
+            (&mut leftovers, fits && e.age < PART_MAX_AGE)
         } else {
-            e.age < IN_USE || kept.saturating_add(e.size) <= max
+            let fits = kept.saturating_add(e.size) <= max;
+            (&mut kept, fits || e.age < IN_USE)
         };
         if stay {
-            kept += e.size;
+            *sum += e.size;
         } else if std::fs::remove_file(&e.path).is_ok() {
             freed += e.size;
             // Opened files have a folder each; fails (rightly) while anything is left in it.
@@ -143,13 +149,37 @@ mod tests {
         let dir = tmp.path().to_owned();
         put(&dir.join("big.mp4"), 1000, Duration::from_secs(5));
         put(&dir.join(".download-1.part"), 1000, Duration::from_secs(60));
-        put(&dir.join(".download-2.part"), 10, DAY);
+        put(&dir.join(".resume.2-20.part"), 10, DAY * 4);
         put(&dir.join("old.jpg"), 10, DAY);
         limit(std::slice::from_ref(&dir), 100);
         assert!(dir.join("big.mp4").exists());
         assert!(dir.join(".download-1.part").exists());
-        assert!(!dir.join(".download-2.part").exists());
+        assert!(!dir.join(".resume.2-20.part").exists());
         assert!(!dir.join("old.jpg").exists());
+    }
+
+    #[test]
+    fn big_leftovers_stay_but_not_all_of_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        let sparse = |name: &str, size: u64, age: u64| {
+            put(&dir.join(name), 0, Duration::ZERO);
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            f.set_len(size).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        };
+        put(&dir.join("seen.jpg"), 50, DAY);
+        // The latest stays even if it is huge; the others, however new, have to fit.
+        sparse(".resume.1-9.part", 3 << 30, 60);
+        sparse(".resume.2-9.part", 1 << 20, 120);
+        limit(std::slice::from_ref(&dir), 100);
+        assert!(dir.join(".resume.1-9.part").exists());
+        assert!(!dir.join(".resume.2-9.part").exists());
+        assert!(dir.join("seen.jpg").exists());
     }
 
     #[test]

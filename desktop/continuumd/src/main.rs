@@ -324,6 +324,7 @@ async fn run(args: Args) -> Result<(), String> {
 
     // Only the one service that runs touches the cache.
     if args.dbus {
+        continuumd::phone::recover_partials(&continuumd::sysinfo::cache_dir());
         continuumd::cache::trim();
     }
 

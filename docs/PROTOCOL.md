@@ -131,6 +131,13 @@ link allows. The desktop accepts the token only from the device it sent it to, o
 keeps the file only if the length and hash match. A raw reply to a request without a token is an
 error. Phones without the cap ignore `token` and send parts.
 
+*Resuming (0.5.22+).* With a token, the desktop may add `"from"` (how many bytes of the file it
+has from an earlier try) and `"size"` (how big the whole file was then). If the file still has
+that size and `0 < from < size`, the phone replies with the same `"from"` and sends only the bytes
+from there on; otherwise `from` is 0 (or missing, from older phones) and everything is sent. The
+SHA-256 always covers the whole file, so a file that changed in between is found out: the desktop
+then drops what it has and starts over.
+
 ### Find my phone (cap `find`)
 - `find.ring {}` (desktop → phone): rings at full alarm volume, even on silent (and lifts Do Not
   Disturb where Android allows it: up to Android 14), until the user

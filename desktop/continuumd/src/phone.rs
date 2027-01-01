@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// A download fails when no part arrives for this long.
 pub const FETCH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same once the phone's main connection is gone.
+pub const FETCH_UNLINKED_TIMEOUT: Duration = Duration::from_secs(4);
 pub const MAX_FETCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const PART_BYTES: u64 = 512 * 1024;
 /// Notifications kept per device; the oldest go first.
@@ -31,11 +33,125 @@ pub struct Destination {
     pub prefix: String,
 }
 
+/// The bytes that arrived aren't the file the phone has (it changed, or an earlier part is bad).
+pub const DAMAGED: &str = "the file was damaged on the way";
+
+/// Less than this isn't worth keeping of a download that stopped.
+const RESUME_MIN: u64 = 1024 * 1024;
+
+/// The hidden file a download is written to (`.download-<req>.<prefix><size>.part`). Dropped
+/// before the download is complete, it is kept as `.resume.<prefix><size>.part` if the phone can
+/// send the rest later, and removed otherwise. Only one download can have it: taking it up again
+/// renames it back.
+struct Partial {
+    path: PathBuf,
+    keep_as: Option<PathBuf>,
+}
+
+impl Partial {
+    fn new(dest: &Destination, req: u32, size: u64, resumable: bool) -> Self {
+        let id = format!("{}{size}", dest.prefix);
+        Self {
+            path: dest.dir.join(format!(".download-{req}.{id}.part")),
+            keep_as: resumable.then(|| dest.dir.join(format!(".resume.{id}.part"))),
+        }
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let have = len(&self.path);
+        match &self.keep_as {
+            // Whatever got furthest stays.
+            Some(to) if have >= RESUME_MIN && have > len(to) => {
+                let _ = std::fs::rename(&self.path, to);
+            }
+            // Also after success, when it has its real name by now.
+            _ => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// What an earlier try of the same download left.
+struct Resume {
+    partial: Partial,
+    have: u64,
+    size: u64,
+}
+
+/// Stopped downloads for `dest`: where, and how big the whole file is.
+fn leftovers(dest: &Destination) -> Vec<(PathBuf, u64)> {
+    let start = format!(".resume.{}", dest.prefix);
+    std::fs::read_dir(&dest.dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let size = name.strip_prefix(&start)?.strip_suffix(".part")?;
+            Some((e.path(), size.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Takes over the leftover of an earlier try, if there is one.
+fn take_up(dest: &Destination, req: u32) -> Option<Resume> {
+    leftovers(dest).into_iter().find_map(|(path, size)| {
+        let partial = Partial::new(dest, req, size, true);
+        // Fails if another download of the same file was quicker.
+        std::fs::rename(&path, &partial.path).ok()?;
+        let mut have = std::fs::metadata(&partial.path).ok()?.len();
+        if have >= size && size > 0 {
+            // Only the check at the end was missing: the last byte comes again, and then that.
+            have = size - 1;
+            let file = File::options().write(true).open(&partial.path).ok()?;
+            file.set_len(have).ok()?;
+        }
+        // In use again: cleaning up the cache leaves it alone.
+        crate::cache::touch(&partial.path);
+        (have > 0).then_some(Resume {
+            partial,
+            have,
+            size,
+        })
+    })
+}
+
+/// After a crash or power cut: what was being downloaded then can be resumed too. Only before
+/// the first download starts.
+pub fn recover_partials(cache: &Path) {
+    let dirs = |d: PathBuf| {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+    };
+    let photos = dirs(cache.join("photos"));
+    let files = dirs(cache.join("files")).flat_map(|d| dirs(d).collect::<Vec<_>>());
+    for dir in photos.chain(files) {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name
+                .strip_prefix(".download-")
+                .and_then(|n| n.split_once('.'))
+                .filter(|(_, id)| id.ends_with(".part"));
+            if let Some((_, id)) = id {
+                let _ = std::fs::rename(e.path(), dir.join(format!(".resume.{id}")));
+            }
+        }
+    }
+}
+
 /// A download in progress: written to a hidden partial file, renamed when complete.
 struct Download {
     meta: PhotoFetchReply,
     file: File,
-    part_path: PathBuf,
+    partial: Partial,
     written: u64,
     track: crate::activity::Handle,
 }
@@ -55,6 +171,8 @@ enum Pending {
         tx: oneshot::Sender<Result<PathBuf, String>>,
         /// Set when the phone may stream the bytes raw on a data connection with this token.
         token: Option<String>,
+        /// What is here already, offered to the phone.
+        resume: Option<Resume>,
     },
 }
 
@@ -118,6 +236,8 @@ impl Requests {
             Some(dest) => {
                 let (tx, rx) = oneshot::channel();
                 let progress = Arc::new(AtomicU64::new(0));
+                // Only raw downloads can start in the middle.
+                let resume = token.as_ref().and_then(|_| take_up(&dest, req));
                 (
                     Pending::Fetch {
                         device: device.to_owned(),
@@ -126,6 +246,7 @@ impl Requests {
                         progress: progress.clone(),
                         tx,
                         token,
+                        resume,
                     },
                     Waiter::Fetch(rx, progress),
                 )
@@ -143,6 +264,16 @@ impl Requests {
         };
         self.lock().insert(req, pending);
         (req, waiter)
+    }
+
+    /// How much of download `req` is here already, and the size the whole file had.
+    pub fn resume_point(&self, req: u32) -> Option<(u64, u64)> {
+        match self.lock().get(&req) {
+            Some(Pending::Fetch {
+                resume: Some(r), ..
+            }) => Some((r.have, r.size)),
+            _ => None,
+        }
     }
 
     /// A request or download to `device` is waiting for its answer.
@@ -170,12 +301,7 @@ impl Requests {
     }
 
     pub fn cancel(&self, req: u32) {
-        if let Some(Pending::Fetch {
-            download: Some(d), ..
-        }) = self.lock().remove(&req)
-        {
-            let _ = std::fs::remove_file(d.part_path);
-        }
+        self.lock().remove(&req);
     }
 
     /// Hands over the raw download `device` opened a data connection for. Only that device's
@@ -240,9 +366,18 @@ impl Requests {
                 progress,
                 tx,
                 token,
+                mut resume,
             }) => {
                 progress.fetch_add(1, Ordering::Relaxed);
-                match step(&d, &dest, req, &mut download, &msg, token.is_some()) {
+                match step(
+                    &d,
+                    &dest,
+                    req,
+                    &mut download,
+                    &mut resume,
+                    &msg,
+                    token.is_some(),
+                ) {
                     Ok(Some(path)) => {
                         let _ = tx.send(Ok(path));
                     }
@@ -256,13 +391,13 @@ impl Requests {
                                 progress,
                                 tx,
                                 token,
+                                resume,
                             },
                         );
                     }
                     Err(e) => {
-                        if let Some(d) = download {
-                            let _ = std::fs::remove_file(d.part_path);
-                        }
+                        // Before the caller hears of it and tries again.
+                        drop((download, resume));
                         let _ = tx.send(Err(e));
                     }
                 }
@@ -279,6 +414,7 @@ fn step(
     dest: &Destination,
     req: u32,
     download: &mut Option<Download>,
+    resume: &mut Option<Resume>,
     msg: &Message,
     raw_allowed: bool,
 ) -> Result<Option<PathBuf>, String> {
@@ -294,14 +430,37 @@ fn step(
             return Err("the phone sent an inconsistent file".into());
         }
         std::fs::create_dir_all(&dest.dir).map_err(|e| e.to_string())?;
-        let part_path = dest.dir.join(format!(".download-{req}.part"));
-        let file = File::create(&part_path).map_err(|e| e.to_string())?;
-        let track = crate::activity::ACTIVITY.start_download(device, &r.name, &dest.prefix, r.size);
+        let (partial, file) = match resume.take() {
+            Some(old) if r.from > 0 => {
+                if !r.raw || (r.from, r.size) != (old.have, old.size) {
+                    return Err("the phone sent an inconsistent file".into());
+                }
+                let file = File::options()
+                    .read(true)
+                    .append(true)
+                    .open(&old.partial.path)
+                    .map_err(|e| e.to_string())?;
+                (old.partial, file)
+            }
+            None if r.from > 0 => return Err("the phone sent an inconsistent file".into()),
+            // From the start: an older phone, or the file changed. Our leftover is dropped.
+            old => {
+                if let Some(mut old) = old {
+                    old.partial.keep_as = None;
+                }
+                let partial = Partial::new(dest, req, r.size, r.raw);
+                let file = File::create(&partial.path).map_err(|e| e.to_string())?;
+                (partial, file)
+            }
+        };
+        let track =
+            crate::activity::ACTIVITY.start_download(device, &r.name, &dest.prefix, r.size, r.from);
+        let r_from = r.from;
         *download = Some(Download {
             meta: r,
             file,
-            part_path,
-            written: 0,
+            partial,
+            written: r_from,
             track,
         });
         return finish_if_done(dest, download);
@@ -332,12 +491,16 @@ fn finish_if_done(
     d.file.sync_all().map_err(|e| e.to_string())?;
     let name = continuum_proto::filename::sanitize(&d.meta.name);
     let path = dest.dir.join(format!("{}{name}", dest.prefix));
-    std::fs::rename(&d.part_path, &path).map_err(|e| e.to_string())?;
+    std::fs::rename(&d.partial.path, &path).map_err(|e| e.to_string())?;
+    for (old, _) in leftovers(dest) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(Some(path))
 }
 
-/// Reads a raw download from its data connection: exactly `size` bytes, then their SHA-256.
-/// The file is kept only if both check out.
+/// Reads a raw download from its data connection: exactly the missing bytes, then the SHA-256 of
+/// the whole file. The file is kept only if both check out; if the connection is lost, what came
+/// stays for the next try.
 pub async fn receive_raw<R: AsyncRead + Unpin>(f: RawFetch, stream: &mut R) -> Result<(), String> {
     let RawFetch {
         dest,
@@ -345,15 +508,11 @@ pub async fn receive_raw<R: AsyncRead + Unpin>(f: RawFetch, stream: &mut R) -> R
         progress,
         mut tx,
     } = f;
-    let part_path = download.part_path.clone();
     let result = tokio::select! {
         r = read_raw(&dest, download, &progress, stream) => r,
         // Nobody wants it any more. Closing the connection makes the phone stop sending.
         _ = tx.closed() => Err("cancelled".to_owned()),
     };
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part_path);
-    }
     let _ = tx.send(result.clone().map(|p| p.unwrap_or_default()));
     result.map(|_| ())
 }
@@ -368,17 +527,28 @@ async fn read_raw<R: AsyncRead + Unpin>(
     let mut download = Some(d);
     let d = download.as_mut().expect("just set");
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    if d.written > 0 {
+        let (path, have) = (d.partial.path.clone(), d.written);
+        hash = tokio::task::spawn_blocking(move || hash_start(&path, have))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
     let mut buf = vec![0u8; CHUNK];
     while d.written < d.meta.size {
         let want = (d.meta.size - d.written).min(CHUNK as u64) as usize;
         let n = stream
             .read(&mut buf[..want])
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "the connection to the phone was lost".to_owned())?;
         if n == 0 {
             return Err("the phone stopped sending".into());
         }
-        d.file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        if let Err(e) = d.file.write_all(&buf[..n]) {
+            // Most likely the disk is full: a leftover would keep it full.
+            d.partial.keep_as = None;
+            return Err(e.to_string());
+        }
         hash.update(&buf[..n]);
         d.written += n as u64;
         d.track.add(n as u64);
@@ -390,9 +560,24 @@ async fn read_raw<R: AsyncRead + Unpin>(
         .await
         .map_err(|_| "the phone didn't finish the file".to_owned())?;
     if hash.finish().as_ref() != sum {
-        return Err("the file was damaged on the way".into());
+        // Nothing of it can be trusted: the next try starts over.
+        d.partial.keep_as = None;
+        return Err(DAMAGED.into());
     }
     finish_if_done(dest, &mut download)
+}
+
+/// The hash of the first `len` bytes, to go on with.
+fn hash_start(path: &Path, len: u64) -> std::io::Result<ring::digest::Context> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut file = File::open(path)?.take(len);
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(hash),
+            n => hash.update(&buf[..n]),
+        }
+    }
 }
 
 /// Current phone notifications per device, newest last.
@@ -588,6 +773,138 @@ mod tests {
         assert_eq!(receiving.await.unwrap().unwrap_err(), "cancelled");
         assert!(!moving());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Sends `bytes` for a raw download and then hangs up; returns the result.
+    async fn attempt(
+        r: &Requests,
+        dir: &tempfile::TempDir,
+        size: u64,
+        from: u64,
+        bytes: &[u8],
+    ) -> (Option<(u64, u64)>, Result<PathBuf, String>) {
+        let (req, w) = r.register_with("phone", dest(dir), Some(TOKEN.into()));
+        let Waiter::Fetch(rx, _) = w else { panic!() };
+        let point = r.resume_point(req);
+        let mut meta = raw_reply(req, size);
+        meta.body["from"] = from.into();
+        r.deliver("phone", meta);
+        if let TakeRaw::Ready(f) = r.take_raw("phone", TOKEN) {
+            let _ = receive_raw(*f, &mut &bytes[..]).await;
+        }
+        (point, rx.await.unwrap())
+    }
+
+    fn names(dir: &tempfile::TempDir) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn stopped_download_goes_on_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Requests::default();
+        let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        let all = with_hash(&data);
+        let size = data.len() as u64;
+        // The connection drops twice.
+        let (point, got) = attempt(&r, &dir, size, 0, &all[..2_000_000]).await;
+        assert!(point.is_none() && got.is_err());
+        assert_eq!(names(&dir), [".resume.7-5000000.part"]);
+        let (point, got) = attempt(&r, &dir, size, 2_000_000, &all[2_000_000..3_500_000]).await;
+        assert_eq!(point, Some((2_000_000, size)));
+        assert!(got.is_err());
+        let (point, got) = attempt(&r, &dir, size, 3_500_000, &all[3_500_000..]).await;
+        assert_eq!(point, Some((3_500_000, size)));
+        assert_eq!(std::fs::read(got.unwrap()).unwrap(), data);
+        assert_eq!(names(&dir), ["7-big.bin"]);
+    }
+
+    #[tokio::test]
+    async fn complete_leftover_only_needs_its_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Requests::default();
+        let data = vec![5u8; 2_000_000];
+        let all = with_hash(&data);
+        let size = data.len() as u64;
+        // Everything arrived, but not the hash.
+        let _ = attempt(&r, &dir, size, 0, &data).await;
+        assert_eq!(names(&dir), [".resume.7-2000000.part"]);
+        let (point, got) = attempt(&r, &dir, size, size - 1, &all[data.len() - 1..]).await;
+        assert_eq!(point, Some((size - 1, size)));
+        assert_eq!(std::fs::read(got.unwrap()).unwrap(), data);
+        assert_eq!(names(&dir), ["7-big.bin"]);
+    }
+
+    #[tokio::test]
+    async fn changed_files_and_older_phones_start_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Requests::default();
+        let data = vec![9u8; 3_000_000];
+        let all = with_hash(&data);
+        let size = data.len() as u64;
+        // Same size, other content: the hash finds it, and nothing of it is used again.
+        let _ = attempt(&r, &dir, size, 0, &vec![1u8; 2_000_000]).await;
+        let (_, got) = attempt(&r, &dir, size, 2_000_000, &all[2_000_000..]).await;
+        assert!(got.unwrap_err().contains("damaged"));
+        assert!(names(&dir).is_empty());
+        // A phone that ignores the offer sends everything.
+        let _ = attempt(&r, &dir, size, 0, &all[..2_000_000]).await;
+        let (point, got) = attempt(&r, &dir, size, 0, &all).await;
+        assert!(point.is_some());
+        assert_eq!(std::fs::read(got.unwrap()).unwrap(), data);
+        assert_eq!(names(&dir), ["7-big.bin"]);
+        // One that claims a start we didn't offer is refused.
+        let other = tempfile::tempdir().unwrap();
+        let (_, got) = attempt(&r, &other, size, 2_000_000, &all[2_000_000..]).await;
+        assert!(got.unwrap_err().contains("inconsistent"));
+        assert!(names(&other).is_empty());
+    }
+
+    #[tokio::test]
+    async fn leftovers_survive_errors_and_power_cuts() {
+        let cache = tempfile::tempdir().unwrap();
+        let photos = cache.path().join("photos/ab");
+        std::fs::create_dir_all(&photos).unwrap();
+        // The computer went off in the middle.
+        std::fs::write(
+            photos.join(".download-3.7-5000000.part"),
+            vec![1; 2_000_000],
+        )
+        .unwrap();
+        recover_partials(cache.path());
+        let to = || Destination {
+            dir: photos.clone(),
+            prefix: "7-".into(),
+        };
+        let kept = photos.join(".resume.7-5000000.part");
+        assert!(kept.exists());
+        let r = Requests::default();
+        // Another photo doesn't get it, nor a second download at the same time.
+        let other = Destination {
+            prefix: "77-".into(),
+            ..to()
+        };
+        let (a, _wa) = r.register_with("phone", Some(other), Some(TOKEN.into()));
+        assert_eq!(r.resume_point(a), None);
+        let (b, _wb) = r.register_with("phone", Some(to()), Some(TOKEN.into()));
+        assert_eq!(r.resume_point(b), Some((2_000_000, 5_000_000)));
+        let (c, _wc) = r.register_with("phone", Some(to()), Some(TOKEN.into()));
+        assert_eq!(r.resume_point(c), None);
+        // The phone is busy, or gone before it answered: still there.
+        r.deliver(
+            "phone",
+            reply("x.reply", serde_json::json!({"req": b, "error": "busy"})),
+        );
+        assert!(kept.exists());
+        let (d, _wd) = r.register_with("phone", Some(to()), Some(TOKEN.into()));
+        assert!(r.resume_point(d).is_some() && !kept.exists());
+        r.fail_device("phone");
+        assert!(kept.exists());
     }
 
     #[tokio::test]

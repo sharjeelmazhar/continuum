@@ -46,9 +46,8 @@ impl Api {
         let path = self
             .on_tokio(async move {
                 let r = daemon.fetch(&id, &kind, body, dest).await;
-                if r.is_ok() {
-                    crate::cache::trim();
-                }
+                // Also when it stopped: what is left of it takes room too.
+                crate::cache::trim();
                 r
             })
             .await?;
@@ -223,9 +222,8 @@ impl Api {
         let path = self
             .on_tokio(async move {
                 let r = daemon.fetch_for_view(&id, body, dest).await;
-                if r.is_ok() {
-                    crate::cache::trim();
-                }
+                // Also when it stopped: what is left of it takes room too.
+                crate::cache::trim();
                 r
             })
             .await?;

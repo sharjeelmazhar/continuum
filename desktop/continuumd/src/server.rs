@@ -184,6 +184,7 @@ async fn handle(
             battery: None,
             tx: tx.clone(),
             kill: kill.clone(),
+            gone: tokio::sync::watch::Sender::new(()),
             caps: hello.caps,
             keepalive: keepalive.clone(),
         },

@@ -304,6 +304,9 @@ pub struct PhotoFetchReply {
     /// SHA-256), not as `photos.part` frames.
     #[serde(default)]
     pub raw: bool,
+    /// Only with `raw`: the bytes start here, as the request asked (`from`); 0 = all of them.
+    #[serde(default)]
+    pub from: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

@@ -49,6 +49,8 @@ pub struct Live {
     pub battery: Option<BatteryStatus>,
     pub tx: mpsc::Sender<Message>,
     pub kill: Arc<Notify>,
+    /// Dropped with this entry, which tells everyone who watches it that the link is over.
+    pub gone: tokio::sync::watch::Sender<()>,
     pub caps: Vec<String>,
     pub keepalive: Arc<crate::keepalive::Keepalive>,
 }
@@ -454,8 +456,29 @@ impl Daemon {
         &self,
         id: &str,
         kind: &str,
+        body: serde_json::Value,
+        dest: Destination,
+    ) -> Result<std::path::PathBuf, String> {
+        let mut resumed = false;
+        let r = self
+            .fetch_once(id, kind, body.clone(), dest.clone(), &mut resumed)
+            .await;
+        match r {
+            // The file changed since the earlier try. That part is gone now: start over.
+            Err(e) if resumed && e == phone::DAMAGED => {
+                self.fetch_once(id, kind, body, dest, &mut resumed).await
+            }
+            r => r,
+        }
+    }
+
+    async fn fetch_once(
+        &self,
+        id: &str,
+        kind: &str,
         mut body: serde_json::Value,
         dest: Destination,
+        resumed: &mut bool,
     ) -> Result<std::path::PathBuf, String> {
         let cap = match kind {
             "photos.fetch" => m::CAP_PHOTOS,
@@ -463,6 +486,12 @@ impl Daemon {
             _ => return Err(format!("unknown download {kind}")),
         };
         let tx = self.link_with(id, cap)?;
+        let mut gone = self
+            .lock()
+            .live
+            .get(id)
+            .map(|l| l.gone.subscribe())
+            .ok_or("the phone disconnected")?;
         let obj = body
             .as_object_mut()
             .ok_or("the request body must be an object")?;
@@ -477,6 +506,13 @@ impl Daemon {
         }
         let (req, waiter) = self.requests.register_with(id, Some(dest), token);
         obj.insert("req".into(), req.into());
+        // Stopped half-way earlier: only the rest, if the file still has that size.
+        let resume = self.requests.resume_point(req);
+        *resumed = resume.is_some();
+        if let Some((have, size)) = resume {
+            obj.insert("from".into(), have.into());
+            obj.insert("size".into(), size.into());
+        }
         let Waiter::Fetch(mut rx, progress) = waiter else {
             unreachable!()
         };
@@ -492,15 +528,44 @@ impl Daemon {
         }
         // Big videos take a while: only a stall counts as a failure.
         let mut seen = 0;
+        // To resume, the phone first reads what it doesn't send: that may take longer.
+        let mut patience = if resume.is_some() { 3 } else { 0 };
+        let mut linked = true;
         loop {
-            match tokio::time::timeout(phone::FETCH_IDLE_TIMEOUT, &mut rx).await {
+            let idle = if linked {
+                phone::FETCH_IDLE_TIMEOUT
+            } else {
+                phone::FETCH_UNLINKED_TIMEOUT
+            };
+            let next = tokio::select! {
+                r = tokio::time::timeout(idle, &mut rx) => r,
+                // The link is over. Bytes that still arrive on their own connection are fine,
+                // but there is no point in waiting long for more.
+                _ = gone.changed(), if linked => {
+                    linked = false;
+                    patience = 0;
+                    seen = progress.load(std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
+            match next {
                 Ok(Ok(r)) => return r,
                 Ok(Err(_)) => return Err("the phone disconnected".into()),
                 Err(_) => {
                     let now = progress.load(std::sync::atomic::Ordering::Relaxed);
-                    if now == seen {
+                    // 1 is the phone's reply; after that come the bytes.
+                    if now > 1 {
+                        patience = 0;
+                    }
+                    if now == seen && patience > 0 {
+                        patience -= 1;
+                    } else if now == seen {
                         self.requests.cancel(req);
-                        return Err("the download stalled".into());
+                        return Err(if linked {
+                            "the download stalled".into()
+                        } else {
+                            "the phone disconnected".into()
+                        });
                     }
                     seen = now;
                 }
@@ -521,7 +586,7 @@ impl Daemon {
         self.view_started.notify_waiters();
         let fetch = async {
             // The phone may need a moment to notice that earlier downloads were given up.
-            for _ in 0..15 {
+            for _ in 0..50 {
                 let r = self
                     .fetch(id, "photos.fetch", body.clone(), dest.clone())
                     .await;
