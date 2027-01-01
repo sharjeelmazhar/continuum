@@ -32,7 +32,8 @@ struct ListReply {
 
 pub struct Storage {
     ctx: Rc<Ctx>,
-    pub widget: gtk::Stack,
+    pub widget: adw::Clamp,
+    stack: gtk::Stack,
     list: gtk::ListBox,
     /// Path bar above the list: one button per folder level.
     crumbs: gtk::Box,
@@ -43,8 +44,9 @@ pub struct Storage {
 }
 
 pub fn build(ctx: &Rc<Ctx>) -> Rc<Storage> {
-    let widget = gtk::Stack::builder()
+    let stack = gtk::Stack::builder()
         .transition_type(gtk::StackTransitionType::Crossfade)
+        .vexpand(true)
         .build();
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -56,6 +58,30 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Storage> {
         .css_classes(["dim-label", "caption"])
         .visible(false)
         .build();
+    let list_content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .build();
+    list_content.append(&list);
+    list_content.append(&note);
+    stack.add_named(
+        &gtk::ScrolledWindow::builder()
+            .child(&list_content)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build(),
+        Some("list"),
+    );
+    stack.add_named(
+        &gtk::Spinner::builder()
+            .spinning(true)
+            .width_request(32)
+            .height_request(32)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build(),
+        Some("loading"),
+    );
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -70,33 +96,16 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Storage> {
             .vscrollbar_policy(gtk::PolicyType::Never)
             .build(),
     );
-    content.append(&list);
-    content.append(&note);
+    content.append(&stack);
     let clamp = adw::Clamp::builder()
         .maximum_size(900)
+        .vexpand(true)
         .child(&content)
         .build();
-    widget.add_named(
-        &gtk::ScrolledWindow::builder()
-            .child(&clamp)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .build(),
-        Some("list"),
-    );
-    widget.add_named(
-        &gtk::Spinner::builder()
-            .spinning(true)
-            .width_request(32)
-            .height_request(32)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Center)
-            .build(),
-        Some("loading"),
-    );
     Rc::new(Storage {
         ctx: ctx.clone(),
-        widget,
+        widget: clamp,
+        stack,
         list,
         crumbs,
         path: RefCell::default(),
@@ -133,7 +142,7 @@ fn join(path: &str, name: &str) -> String {
 fn open_folder(page: &Rc<Storage>, path: String) {
     page.path.replace(path.clone());
     fill_crumbs(page, &path);
-    page.widget.set_visible_child_name("loading");
+    page.stack.set_visible_child_name("loading");
     let page = page.clone();
     glib::spawn_future_local(async move {
         let result = page
@@ -164,15 +173,15 @@ fn open_folder(page: &Rc<Storage>, path: String) {
                 };
                 page.note.set_label(&note);
                 page.note.set_visible(!note.is_empty());
-                page.widget.set_visible_child_name("list");
+                page.stack.set_visible_child_name("list");
             }
             Err(e) => {
                 let status = ctx::error_page(&e, "Files");
-                if let Some(old) = page.widget.child_by_name("status") {
-                    page.widget.remove(&old);
+                if let Some(old) = page.stack.child_by_name("status") {
+                    page.stack.remove(&old);
                 }
-                page.widget.add_named(&status, Some("status"));
-                page.widget.set_visible_child_name("status");
+                page.stack.add_named(&status, Some("status"));
+                page.stack.set_visible_child_name("status");
             }
         }
     });
