@@ -83,8 +83,8 @@ pub struct Photos {
     /// Thumbnails the viewer needs next; they go before the grid's.
     wanted: RefCell<Vec<i64>>,
     viewer: RefCell<std::rc::Weak<Viewer>>,
-    /// Videos play without sound until it is turned on again.
-    muted: Cell<bool>,
+    /// Volume of videos, kept from one to the next.
+    sound: Cell<crate::player::Sound>,
     requested: RefCell<HashSet<i64>>,
     fetching: Cell<bool>,
     device: RefCell<String>,
@@ -119,7 +119,7 @@ pub fn build(ctx: &Rc<Ctx>) -> Rc<Photos> {
         queue: RefCell::default(),
         wanted: RefCell::default(),
         viewer: RefCell::default(),
-        muted: Cell::new(false),
+        sound: Cell::default(),
         requested: RefCell::default(),
         fetching: Cell::new(false),
         device: RefCell::default(),
@@ -1122,6 +1122,15 @@ impl Viewer {
             Key::f if !ctrl => self.toggle_full(),
             Key::F11 => self.toggle_full(),
             Key::Escape if self.full.borrow().is_some() => self.set_full(false),
+            // On a focused slider, Up and Down move that one.
+            Key::Up | Key::Down if !ctrl => {
+                let on_slider = self.focused().is_some_and(|f| f.is::<gtk::Scale>());
+                let Some(p) = player.filter(|_| !on_slider) else {
+                    return false;
+                };
+                p.nudge_volume(if key == Key::Up { 0.05 } else { -0.05 });
+                self.show_arrows(true);
+            }
             // The letters of YouTube's player.
             Key::k | Key::j | Key::l | Key::m if !ctrl => {
                 let Some(p) = player else { return false };
@@ -1439,7 +1448,7 @@ impl Viewer {
     }
 
     fn play(self: &Rc<Self>, path: std::path::PathBuf, clicked: bool) {
-        let player = crate::player::Player::new(&path, self.page.muted.get());
+        let player = crate::player::Player::new(&path, self.page.sound.get());
         self.ready(path, None);
         let Some(player) = player else {
             // No GStreamer GTK sink on this computer: use the video player.
@@ -1463,7 +1472,7 @@ impl Viewer {
                 return;
             };
             match e {
-                crate::player::Event::Muted(on) => v.page.muted.set(on),
+                crate::player::Event::Volume(s) => v.page.sound.set(s),
                 crate::player::Event::Fullscreen => v.toggle_full(),
                 // Not from inside the player's own callback: this drops it.
                 crate::player::Event::Failed => {

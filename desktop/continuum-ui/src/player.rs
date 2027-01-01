@@ -24,7 +24,23 @@ pub enum Event {
     Failed,
     /// Double-clicked.
     Fullscreen,
-    Muted(bool),
+    /// How loud (0 to 1, as the slider shows it), and whether it is muted.
+    Volume(Sound),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Sound {
+    pub level: f64,
+    pub muted: bool,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self {
+            level: 1.0,
+            muted: false,
+        }
+    }
 }
 
 type Handler = Box<dyn Fn(Event)>;
@@ -36,6 +52,11 @@ pub struct Player {
     controls: gtk::Box,
     play: gtk::Button,
     mute: gtk::Button,
+    volume: gtk::Scale,
+    sound: Cell<Sound>,
+    /// The volume before the current run of changes (a drag, a held key), and the last change.
+    /// Turned down to nothing, "unmute" goes back to it.
+    before: Cell<(f64, std::time::Instant)>,
     seek: gtk::Scale,
     time: gtk::Label,
     /// Play or pause sign that shows for a moment after a click on the video.
@@ -75,7 +96,7 @@ fn button(icon: &str) -> gtk::Button {
 }
 
 impl Player {
-    pub fn new(path: &Path, muted: bool) -> Option<Rc<Self>> {
+    pub fn new(path: &Path, sound: Sound) -> Option<Rc<Self>> {
         gst::init().ok()?;
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .build()
@@ -110,6 +131,14 @@ impl Player {
 
         let play = button("media-playback-pause-symbolic");
         let mute = button("audio-volume-high-symbolic");
+        let volume = gtk::Scale::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .width_request(90)
+            .focus_on_click(false)
+            .tooltip_text("Volume (Up and Down)")
+            .adjustment(&gtk::Adjustment::new(1.0, 0.0, 1.0, 0.05, 0.1, 0.0))
+            .build();
+        volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
         let seek = gtk::Scale::builder()
             .orientation(gtk::Orientation::Horizontal)
             .hexpand(true)
@@ -133,6 +162,7 @@ impl Player {
         controls.append(&seek);
         controls.append(&time);
         controls.append(&mute);
+        controls.append(&volume);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.append(&area);
         widget.append(&controls);
@@ -143,6 +173,12 @@ impl Player {
             controls,
             play,
             mute,
+            volume,
+            sound: Cell::new(sound),
+            before: Cell::new((
+                if sound.level > 0.0 { sound.level } else { 0.5 },
+                std::time::Instant::now(),
+            )),
             seek,
             time,
             flash,
@@ -157,7 +193,7 @@ impl Player {
             watch: RefCell::default(),
         });
         player.wire(&picture);
-        player.set_muted(muted);
+        player.set_sound(sound);
         player.set_playing(true);
         Some(player)
     }
@@ -185,6 +221,14 @@ impl Player {
             if let Some(p) = weak.upgrade() {
                 p.toggle_mute();
             }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.volume.connect_change_value(move |_, _, value| {
+            if let Some(p) = weak.upgrade() {
+                p.change_volume(value);
+            }
+            glib::Propagation::Stop
         });
 
         // A click on the video plays or pauses, a double click is for full screen (its two
@@ -320,20 +364,61 @@ impl Player {
     }
 
     pub fn toggle_mute(&self) {
-        let on = !self.playbin.property::<bool>("mute");
-        self.set_muted(on);
-        self.tell(Event::Muted(on));
+        let Sound { level, muted } = self.sound.get();
+        // Turned all the way down, "unmute" has to make it audible.
+        let silent = muted || level == 0.0;
+        self.set_sound(Sound {
+            level: if level == 0.0 {
+                self.before.get().0
+            } else {
+                level
+            },
+            muted: !silent,
+        });
     }
 
-    fn set_muted(&self, on: bool) {
-        self.playbin.set_property("mute", on);
-        let (icon, name) = if on {
-            ("audio-volume-muted-symbolic", "Unmute")
-        } else {
-            ("audio-volume-high-symbolic", "Mute")
+    /// Louder or quieter by `by`.
+    pub fn nudge_volume(&self, by: f64) {
+        let Sound { level, muted } = self.sound.get();
+        match muted {
+            false => self.change_volume(level + by),
+            // Louder than nothing is what it was before; quieter is still nothing.
+            true if by > 0.0 => self.toggle_mute(),
+            true => {}
+        }
+    }
+
+    fn change_volume(&self, level: f64) {
+        // In steps of 1%, so that several steps down end at exactly nothing.
+        let level = (level.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let (mut before, last) = self.before.get();
+        let was = self.sound.get().level;
+        if last.elapsed() > std::time::Duration::from_secs(1) && was > 0.0 {
+            before = was.max(0.1);
+        }
+        self.before.set((before, std::time::Instant::now()));
+        self.set_sound(Sound {
+            level,
+            muted: false,
+        });
+    }
+
+    fn set_sound(&self, s: Sound) {
+        self.sound.set(s);
+        // Ears hear loudness about cubically: the middle of the slider sounds half as loud.
+        self.playbin.set_property("volume", s.level.powi(3));
+        self.playbin.set_property("mute", s.muted);
+        self.volume.set_value(if s.muted { 0.0 } else { s.level });
+        let (icon, name) = match s {
+            Sound { muted: true, .. } => ("audio-volume-muted-symbolic", "Unmute"),
+            Sound { level: 0.0, .. } => ("audio-volume-muted-symbolic", "Unmute"),
+            s if s.level < 0.34 => ("audio-volume-low-symbolic", "Mute"),
+            s if s.level < 0.67 => ("audio-volume-medium-symbolic", "Mute"),
+            _ => ("audio-volume-high-symbolic", "Mute"),
         };
         self.mute.set_icon_name(icon);
         self.mute.set_tooltip_text(Some(&format!("{name} (M)")));
+        self.tell(Event::Volume(s));
     }
 
     /// Jumps `by` seconds forward or back.
