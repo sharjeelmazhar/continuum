@@ -1,5 +1,6 @@
 package io.github.sharjeelmazhar.continuum.feature
 
+import io.github.sharjeelmazhar.continuum.proto.ContactNumber
 import io.github.sharjeelmazhar.continuum.proto.Limits
 import io.github.sharjeelmazhar.continuum.proto.SmsMessage
 import io.github.sharjeelmazhar.continuum.proto.SmsThread
@@ -33,6 +34,25 @@ object SmsData {
 
     /** Rows scanned at most when building the thread list. */
     const val SCAN_MAX = 3000
+
+    /**
+     * [selection] without the messages in the SMS app's trash. Some phones (Xiaomi) keep deleted
+     * texts for a while and only set a `deleted` column of their own, if the table has one.
+     */
+    fun notDeleted(selection: String?, columns: Collection<String>): String? = when {
+        "deleted" !in columns -> selection
+        selection == null -> NOT_DELETED
+        else -> "($selection) AND $NOT_DELETED"
+    }
+
+    private const val NOT_DELETED = "(deleted IS NULL OR deleted = 0)"
+
+    /** One entry per number (a contact often has the same one twice, written differently). */
+    fun contacts(rows: List<ContactNumber>, limit: Int): List<ContactNumber> = rows
+        .filter { Limits.smsAddress(it.number) != null }
+        .distinctBy { c -> c.number.filter { it.isDigit() }.takeLast(9).ifEmpty { c.number } }
+        .take(limit)
+        .map { ContactNumber(Limits.cutUtf8(it.name, Limits.CONTACT_NAME_MAX_BYTES), it.number.trim()) }
 
     fun isOut(type: Int) = type != TYPE_INBOX
 

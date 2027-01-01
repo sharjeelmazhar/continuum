@@ -81,4 +81,19 @@ class SmsDataTest {
         assertEquals(TYPE_INBOX, SmsData.mmsType(1))
         assertEquals(TYPE_SENT, SmsData.mmsType(2))
     }
+
+    @Test
+    fun `texts in the phone's trash are left out where the phone marks them`() {
+        assertEquals("a = ?", SmsData.notDeleted("a = ?", setOf("_id", "body")))
+        assertEquals(null, SmsData.notDeleted(null, emptySet()))
+        assertEquals("(deleted IS NULL OR deleted = 0)", SmsData.notDeleted(null, setOf("_id", "deleted")))
+        assertEquals("(a = ? OR b) AND (deleted IS NULL OR deleted = 0)", SmsData.notDeleted("a = ? OR b", setOf("deleted")))
+    }
+
+    @Test
+    fun `contacts are listed once per number`() {
+        val c = { name: String, number: String -> io.github.sharjeelmazhar.continuum.proto.ContactNumber(name, number) }
+        val rows = listOf(c("Alex", "+1 555 010 0123"), c("Alex", "5550100123"), c("Bo", ""), c("Cy", "555-0199"), c("Di", "555-0188"))
+        assertEquals(listOf(c("Alex", "+1 555 010 0123"), c("Cy", "555-0199")), SmsData.contacts(rows, 2))
+    }
 }

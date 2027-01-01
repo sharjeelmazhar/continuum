@@ -102,6 +102,10 @@ class RequestsTest {
         // 5000 emoji are 10000 UTF-16 units but 5000 characters.
         assertEquals(5000, Limits.smsBody("😀".repeat(5000))!!.codePointCount(0, 10000))
         assertNull(Limits.smsAddress(""))
+        assertNull(Limits.contactQuery("  "))
+        assertNull(Limits.contactQuery("a\nb"))
+        assertNull(Limits.contactQuery("x".repeat(65)))
+        assertEquals("Al", Limits.contactQuery(" Al "))
         assertNull(Limits.smsAddress("+1555\n0100"))
         assertNull(Limits.smsAddress("1".repeat(65)))
         assertEquals("+15550100", Limits.smsAddress(" +15550100 "))

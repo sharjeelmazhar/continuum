@@ -14,7 +14,9 @@ import android.os.Looper
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
+import io.github.sharjeelmazhar.continuum.proto.ContactNumber
 import io.github.sharjeelmazhar.continuum.proto.Limits
 import io.github.sharjeelmazhar.continuum.proto.SmsMessage
 import io.github.sharjeelmazhar.continuum.proto.SmsThread
@@ -39,6 +41,7 @@ class Sms(private val context: Context) {
 
     fun canRead() = granted(Manifest.permission.READ_SMS)
     fun canSend() = granted(Manifest.permission.SEND_SMS)
+    fun canReadContacts() = granted(Manifest.permission.READ_CONTACTS)
     private fun granted(p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
 
     fun threads(limit: Int): List<SmsThread> {
@@ -119,23 +122,53 @@ class Sms(private val context: Context) {
 
     /** Hands the text to the modem (split into parts as needed). Throws if Android refuses. */
     fun send(address: String, body: String) {
-        val sms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.getSystemService(SmsManager::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            SmsManager.getDefault()
-        } ?: throw IllegalStateException("this phone can't send texts")
+        val sms = smsManager() ?: throw IllegalStateException("this phone can't send texts")
         val parts = sms.divideMessage(body)
         // Android saves it to "Sent" for us (we aren't the default SMS app).
         sms.sendMultipartTextMessage(address, null, parts, null, null)
     }
+
+    /**
+     * The SIM for texts. On a two-SIM phone set to ask every time there is no default one, and
+     * Android would drop the text: use the phone's main SIM then.
+     */
+    private fun smsManager(): SmsManager? {
+        val chosen = SubscriptionManager.getDefaultSmsSubscriptionId()
+        val sim = if (chosen != SubscriptionManager.INVALID_SUBSCRIPTION_ID) chosen else SubscriptionManager.getDefaultSubscriptionId()
+        val known = sim != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val m = context.getSystemService(SmsManager::class.java)
+            return if (known) m?.createForSubscriptionId(sim) else m
+        }
+        @Suppress("DEPRECATION")
+        return if (known) SmsManager.getSmsManagerForSubscriptionId(sim) else SmsManager.getDefault()
+    }
+
+    /** Contacts with a number whose name or number matches, by name. */
+    fun searchContacts(query: String, limit: Int): List<ContactNumber> {
+        val uri = Uri.withAppendedPath(ContactsContract.CommonDataKinds.Phone.CONTENT_FILTER_URI, Uri.encode(query))
+        val cols = arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER)
+        val rows = read(uri, cols, null, null, ContactsContract.CommonDataKinds.Phone.SORT_KEY_PRIMARY, limit * 4) { c ->
+            ContactNumber(c.getString(0).orEmpty(), c.getString(1).orEmpty())
+        }
+        return SmsData.contacts(rows, limit)
+    }
+
+    /** The table's columns, read once: phone makers add their own. */
+    private fun columns(uri: Uri): Set<String> = synchronized(columnCache) {
+        columnCache.getOrPut(uri) {
+            runCatching { cr.query(uri, null, null, null, "_id DESC LIMIT 1")?.use { it.columnNames.toSet() } }.getOrNull().orEmpty()
+        }
+    }
+
+    private val columnCache = HashMap<Uri, Set<String>>()
 
     private fun querySms(selection: String?, args: Array<String>?, max: Int): List<SmsRow> {
         val projection = arrayOf(
             Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY,
             Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.READ, Telephony.Sms.STATUS,
         )
-        return read(Telephony.Sms.CONTENT_URI, projection, selection, args, "${Telephony.Sms.DATE} DESC", max) { c ->
+        return read(Telephony.Sms.CONTENT_URI, projection, SmsData.notDeleted(selection, columns(Telephony.Sms.CONTENT_URI)), args, "${Telephony.Sms.DATE} DESC", max) { c ->
             SmsRow(
                 id = c.getLong(0),
                 thread = c.getLong(1),
@@ -153,7 +186,7 @@ class Sms(private val context: Context) {
     private fun queryMms(selection: String?, args: Array<String>?, max: Int): List<SmsRow> {
         val projection = arrayOf(Telephony.Mms._ID, Telephony.Mms.THREAD_ID, Telephony.Mms.DATE, Telephony.Mms.MESSAGE_BOX, Telephony.Mms.READ)
         return runCatching {
-            read(Telephony.Mms.CONTENT_URI, projection, selection, args, "${Telephony.Mms.DATE} DESC", max) { c ->
+            read(Telephony.Mms.CONTENT_URI, projection, SmsData.notDeleted(selection, columns(Telephony.Mms.CONTENT_URI)), args, "${Telephony.Mms.DATE} DESC", max) { c ->
                 SmsRow(-c.getLong(0), c.getLong(1), "", SmsData.MMS_TEXT, c.getLong(2) * 1000, SmsData.mmsType(c.getInt(3)), c.getInt(4) != 0)
             }
         }.getOrDefault(emptyList())

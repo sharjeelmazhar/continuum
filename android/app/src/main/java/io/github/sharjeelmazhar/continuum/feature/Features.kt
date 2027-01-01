@@ -5,6 +5,8 @@ import android.net.Uri
 import android.util.Log
 import io.github.sharjeelmazhar.continuum.net.Session
 import io.github.sharjeelmazhar.continuum.proto.Ack
+import io.github.sharjeelmazhar.continuum.proto.ContactsSearch
+import io.github.sharjeelmazhar.continuum.proto.ContactsSearchReply
 import io.github.sharjeelmazhar.continuum.proto.Envelope
 import io.github.sharjeelmazhar.continuum.proto.ErrorReply
 import io.github.sharjeelmazhar.continuum.proto.FeatureType
@@ -198,6 +200,14 @@ class Features(
                     ComputerPing.Result.OFF -> replyError(replyType, req, "notifications from the computer are switched off on the phone")
                     ComputerPing.Result.TOO_MANY -> replyError(replyType, req, "too many notifications in a minute")
                 }
+            }
+            FeatureType.CONTACTS_SEARCH -> {
+                val r = msg.parse(ContactsSearch.serializer())
+                val query = Limits.contactQuery(r.query) ?: throw BadRequest()
+                // Part of Messages: only while the computer may read texts too.
+                if (!sms.canRead() || !sms.canReadContacts()) return replyError(replyType, req, ErrorReply.PERMISSION)
+                val found = sms.searchContacts(query, r.limit.coerceIn(1, Limits.CONTACTS_MAX))
+                reply(replyType, ContactsSearchReply.serializer(), ContactsSearchReply(req, found))
             }
             FeatureType.SMS_SEND -> {
                 val r = msg.parse(SmsSend.serializer())

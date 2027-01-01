@@ -45,6 +45,7 @@ pub const REQUESTS: &[(&str, &str)] = &[
     ("sms.threads", CAP_SMS),
     ("sms.messages", CAP_SMS),
     ("sms.send", CAP_SMS),
+    ("contacts.search", CAP_CONTACTS),
     ("ping.show", CAP_PING),
 ];
 
@@ -87,6 +88,8 @@ pub const CAPS: &[&str] = &[
 ];
 pub const CAP_PHOTOS: &str = "photos";
 pub const CAP_SMS: &str = "sms";
+/// The phone looks up contacts for a new message (`contacts.search`).
+pub const CAP_CONTACTS: &str = "contacts";
 pub const CAP_NOTIF: &str = "notif";
 pub const CAP_FILES: &str = "files";
 /// Downloads can stream raw on a data connection (`*.fetch` with a `token`).

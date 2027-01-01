@@ -153,6 +153,7 @@ dropped and every field is cut on the phone too. On the desktop, `continuum-ping
 | `sms.threads` | `req`, `limit` 1–200 | `threads`: `[{ "thread" (i64), "address", "name" (contact name or ""), "snippet", "date" (ms), "unread" (count), "out" (last message was sent by the phone), "photo" (0.5.1+: the contact's photo, 96 px base64 JPEG, or "" when there is none or the 500 KB photo budget is used up) }]`, newest first |
 | `sms.messages` | `req`, `thread`, `before` (ms, 0 = newest), `limit` 1–200 | `messages`: `[{ "id", "address", "body", "date", "out", "status" ("sent", "sending", "failed", "received") }]`, **oldest first** (the newest `limit` messages older than `before`) |
 | `sms.send` | `req`, `address`, `body` (1–5000 characters) | `{}` once the phone has handed it to the modem |
+| `contacts.search` (cap `contacts`, 0.5.19+) | `req`, `query` (1–64 characters, part of a name or number), `limit` 1–20 | `contacts`: `[{ "name", "number" }]`, by name, each number once; needs Messages and contacts access |
 
 A `sms.messages` page may hold fewer than `limit` messages: the phone keeps the reply under
 about 800 KB (each body at most 20,000 bytes) by leaving out the oldest, so paging with `before`
@@ -163,7 +164,8 @@ arrived, was sent, read or deleted, or a whole conversation was deleted, archive
 restored; the phone watches `content://sms`, `content://mms` and `content://mms-sms/`). The
 desktop reloads what it shows. 0.5.14+: `sms.threads` leaves out conversations the SMS app hides
 from its inbox (threads table `archived = 1`: archived chats, and Google Messages' trash, which
-keeps the messages for 30 days). Text SMS only for now (MMS show
+keeps the messages for 30 days). 0.5.19+: messages a phone maker's SMS app keeps in its own
+trash (a non-zero `deleted` column, if the table has one) are left out everywhere. Text SMS only for now (MMS show
 as `[MMS]` snippets).
 
 ### Notifications (cap `notif`)

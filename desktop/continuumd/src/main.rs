@@ -26,7 +26,11 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         data_dir: Store::default_dir(),
-        port: DEFAULT_PORT,
+        // Development aid: a second service next to the installed one.
+        port: std::env::var("CONTINUUM_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(DEFAULT_PORT),
         dbus: true,
         mdns: true,
         print_pair_uri: false,

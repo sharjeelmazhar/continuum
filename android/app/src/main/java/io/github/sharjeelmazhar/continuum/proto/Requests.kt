@@ -20,6 +20,7 @@ object FeatureType {
     const val SMS_MESSAGES = "sms.messages"
     const val SMS_SEND = "sms.send"
     const val SMS_CHANGED = "sms.changed"
+    const val CONTACTS_SEARCH = "contacts.search"
     const val NOTIF_POSTED = "notif.posted"
     const val NOTIF_REMOVED = "notif.removed"
     const val NOTIF_DISMISS = "notif.dismiss"
@@ -38,7 +39,7 @@ object FeatureType {
     /** Phone → desktop: open the mirror window (the phone's Quick Settings tile). */
     const val MIRROR_REQUEST = "mirror.request"
 
-    val REQUESTS = setOf(PHOTOS_LIST, PHOTOS_THUMBS, PHOTOS_FETCH, PHOTOS_SEND, SMS_THREADS, SMS_MESSAGES, SMS_SEND, FILES_LIST, FILES_FETCH, PING_SHOW)
+    val REQUESTS = setOf(PHOTOS_LIST, PHOTOS_THUMBS, PHOTOS_FETCH, PHOTOS_SEND, SMS_THREADS, SMS_MESSAGES, SMS_SEND, CONTACTS_SEARCH, FILES_LIST, FILES_FETCH, PING_SHOW)
 
     fun reply(type: String) = "$type.reply"
 }
@@ -58,6 +59,9 @@ object Limits {
     const val THUMBS_BUDGET = 900_000
     const val SMS_BODY_MAX = 5000
     const val SMS_ADDRESS_MAX = 64
+    const val CONTACT_QUERY_MAX = 64
+    const val CONTACTS_MAX = 20
+    const val CONTACT_NAME_MAX_BYTES = 400
 
     /** UTF-8 bytes of message bodies per `sms.messages` reply (the frame limit is 1 MiB). */
     const val MESSAGES_BUDGET = 800_000
@@ -84,6 +88,9 @@ object Limits {
 
     /** Text for an outgoing SMS: 1–5000 characters (code points), or null. */
     fun smsBody(s: String): String? = s.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= SMS_BODY_MAX }
+
+    /** What to look for in the contacts, or null if there is nothing to look for. */
+    fun contactQuery(s: String): String? = s.trim().takeIf { q -> q.isNotEmpty() && q.length <= CONTACT_QUERY_MAX && q.none { Character.isISOControl(it) } }
 
     /** A phone number or short code: printable, no control characters, sensible length. */
     fun smsAddress(s: String): String? {
@@ -248,6 +255,16 @@ data class SmsMessagesReply(val req: Long, val messages: List<SmsMessage>)
 
 @Serializable
 data class SmsSend(val req: Long, val address: String, val body: String)
+
+/** Who to write to: contacts whose name or number matches `query`. */
+@Serializable
+data class ContactsSearch(val req: Long, val query: String, val limit: Int = 8)
+
+@Serializable
+data class ContactNumber(val name: String, val number: String)
+
+@Serializable
+data class ContactsSearchReply(val req: Long, val contacts: List<ContactNumber>)
 
 // ---- Notifications ----
 

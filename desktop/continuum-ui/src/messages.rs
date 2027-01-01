@@ -52,6 +52,19 @@ struct Sms {
     status: String,
 }
 
+/// Someone in the phone's contacts, for a new message.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct Contact {
+    #[serde(default)]
+    name: String,
+    number: String,
+}
+
+#[derive(Deserialize)]
+struct ContactsReply {
+    contacts: Vec<Contact>,
+}
+
 #[derive(Deserialize)]
 struct ThreadsReply {
     threads: Vec<Thread>,
@@ -715,10 +728,54 @@ fn select_thread(page: &Rc<Messages>, i: usize) {
     }
 }
 
+/// Opens the conversation with a number: the one there is, or a new one.
+fn write_to(page: &Rc<Messages>, number: &str, name: &str) {
+    let existing = page
+        .threads
+        .borrow()
+        .iter()
+        .position(|t| same_number(&t.address, number));
+    if let Some(i) = existing {
+        select_thread(page, i);
+        return;
+    }
+    page.list.unselect_all();
+    show_conversation(
+        page,
+        Open {
+            thread: None,
+            address: number.to_owned(),
+            title: if name.is_empty() { number } else { name }.to_owned(),
+        },
+    );
+}
+
+/// Contacts to offer below the conversations already found.
+fn new_people(contacts: Vec<Contact>, threads: &[Thread], max: usize) -> Vec<Contact> {
+    contacts
+        .into_iter()
+        .filter(|c| !threads.iter().any(|t| same_number(&t.address, &c.number)))
+        .take(max)
+        .collect()
+}
+
+/// Asks the phone for contacts matching what was typed; none if it can't (an older app, no
+/// contacts access): a number still works.
+async fn find_contacts(page: &Messages, query: &str) -> Vec<Contact> {
+    let body = serde_json::json!({ "query": query, "limit": 20 });
+    page.ctx
+        .request("contacts.search", body)
+        .await
+        .ok()
+        .and_then(|v| serde_json::from_value::<ContactsReply>(v).ok())
+        .map(|r| r.contacts)
+        .unwrap_or_default()
+}
+
 fn new_conversation(page: &Rc<Messages>) {
     let dialog = adw::AlertDialog::new(
         Some("New Message"),
-        Some("Type a name from your conversations, or a phone number."),
+        Some("Type a name from your phone's contacts, or a phone number."),
     );
     let entry = gtk::Entry::builder()
         .placeholder_text("Name or phone number")
@@ -740,9 +797,13 @@ fn new_conversation(page: &Rc<Messages>) {
     dialog.set_default_response(Some("start"));
     dialog.set_close_response("cancel");
     let found: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let people: Rc<RefCell<Vec<Contact>>> = Rc::default();
+    // Bumped on every keystroke, so a late answer for older text is dropped.
+    let typed = Rc::new(Cell::new(0u32));
     {
         let (page, dialog, results, found) =
             (page.clone(), dialog.clone(), results.clone(), found.clone());
+        let people = people.clone();
         entry.connect_changed(move |e| {
             let text = e.text();
             let threads = page.threads.borrow();
@@ -769,7 +830,54 @@ fn new_conversation(page: &Rc<Messages>) {
             }
             results.set_visible(!hits.is_empty());
             dialog.set_response_enabled("start", as_number(&text).is_some() || !hits.is_empty());
+            drop(threads);
             *found.borrow_mut() = hits;
+            people.borrow_mut().clear();
+
+            let turn = typed.get() + 1;
+            typed.set(turn);
+            let query = text.trim().to_owned();
+            if query.is_empty() || query.chars().count() > 64 {
+                return;
+            }
+            let (page, dialog, results) = (page.clone(), dialog.clone(), results.clone());
+            let (found, people, typed) = (found.clone(), people.clone(), typed.clone());
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(200)).await;
+                if typed.get() != turn {
+                    return;
+                }
+                let contacts = find_contacts(&page, &query).await;
+                if typed.get() != turn {
+                    return;
+                }
+                let max = 6usize.saturating_sub(found.borrow().len());
+                let fresh = new_people(contacts, &page.threads.borrow(), max);
+                for c in &fresh {
+                    let title = if c.name.is_empty() {
+                        &c.number
+                    } else {
+                        &c.name
+                    };
+                    let row = adw::ActionRow::builder()
+                        .title(glib::markup_escape_text(title))
+                        .subtitle(glib::markup_escape_text(&c.number))
+                        .activatable(true)
+                        .build();
+                    row.add_prefix(&adw::Avatar::new(32, Some(title), !c.name.is_empty()));
+                    let (page, dialog, c) = (page.clone(), dialog.clone(), c.clone());
+                    row.connect_activated(move |_| {
+                        dialog.close();
+                        write_to(&page, &c.number, &c.name);
+                    });
+                    results.append(&row);
+                }
+                if !fresh.is_empty() {
+                    results.set_visible(true);
+                    dialog.set_response_enabled("start", true);
+                }
+                *people.borrow_mut() = fresh;
+            });
         });
     }
     let window = page.ctx.window.clone();
@@ -781,30 +889,18 @@ fn new_conversation(page: &Rc<Messages>) {
         let text = entry.text();
         let Some(number) = as_number(&text) else {
             // A name: the best match.
-            if let Some(&i) = found.borrow().first() {
-                select_thread(&page, i);
+            let (thread, person) = (
+                found.borrow().first().copied(),
+                people.borrow().first().cloned(),
+            );
+            match (thread, person) {
+                (Some(i), _) => select_thread(&page, i),
+                (None, Some(c)) => write_to(&page, &c.number, &c.name),
+                _ => {}
             }
             return;
         };
-        let existing = page
-            .threads
-            .borrow()
-            .iter()
-            .position(|t| same_number(&t.address, &number));
-        match existing {
-            Some(i) => select_thread(&page, i),
-            None => {
-                page.list.unselect_all();
-                show_conversation(
-                    &page,
-                    Open {
-                        thread: None,
-                        address: number.clone(),
-                        title: number,
-                    },
-                );
-            }
-        }
+        write_to(&page, &number, "");
     });
     dialog.present(Some(&window));
 }
@@ -893,5 +989,21 @@ mod tests {
         assert_eq!(matching(&list, "0100", 5), vec![1]);
         assert!(matching(&list, "  ", 5).is_empty());
         assert!(matching(&list, "zed", 5).is_empty());
+    }
+
+    #[test]
+    fn contacts_with_a_conversation_are_not_offered_twice() {
+        let c = |name: &str, number: &str| Contact {
+            name: name.into(),
+            number: number.into(),
+        };
+        let list = [thread(1, "Alex", "+15550101234")];
+        let all = vec![
+            c("Alex", "555-010-1234"),
+            c("Bo", "5550199"),
+            c("Cy", "5550188"),
+        ];
+        assert_eq!(new_people(all.clone(), &list, 1), vec![c("Bo", "5550199")]);
+        assert_eq!(new_people(all, &[], 5).len(), 3);
     }
 }
