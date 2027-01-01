@@ -64,7 +64,7 @@ object FileSender {
 
     /**
      * A download the computer asked for (`*.fetch` with a token): `data.hello`, the [size] bytes
-     * of [input], then their SHA-256.
+     * of [input] without the first [from], then the SHA-256 of all of them.
      */
     fun streamRaw(
         host: String,
@@ -73,28 +73,44 @@ object FileSender {
         token: String,
         input: java.io.InputStream,
         size: Long,
+        from: Long,
         onProgress: (sent: Long) -> Unit,
     ) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        // Before connecting, so the connection doesn't sit idle meanwhile.
+        copyHashed(input, 0, from, digest, null) {}
         Tls.connect(host, port, Identity.get(), pinned).use { socket ->
             socket.soTimeout = 30_000
             val out = BufferedOutputStream(socket.outputStream, BUFFER)
             Frame.write(out, Envelope.of(MessageType.DATA_HELLO, DataHello.serializer(), DataHello(token)))
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(BUFFER)
-            var sent = 0L
-            while (sent < size) {
-                val n = input.read(buf, 0, minOf(buf.size.toLong(), size - sent).toInt())
-                if (n < 0) throw IOException("file got shorter while sending")
-                digest.update(buf, 0, n)
-                out.write(buf, 0, n)
-                sent += n
-                onProgress(sent)
-            }
+            copyHashed(input, from, size, digest, out, onProgress)
             out.write(digest.digest())
             out.flush()
             // As for shares: let the computer close first so no bytes are lost to a reset.
             socket.soTimeout = 120_000
+            val buf = ByteArray(BUFFER)
             runCatching { while (socket.inputStream.read(buf) >= 0) Unit }
+        }
+    }
+
+    /** Reads the bytes [start] until [end] of a file from [input] into [digest] and [out]. */
+    internal fun copyHashed(
+        input: java.io.InputStream,
+        start: Long,
+        end: Long,
+        digest: MessageDigest,
+        out: java.io.OutputStream?,
+        onProgress: (pos: Long) -> Unit,
+    ) {
+        val buf = ByteArray(BUFFER)
+        var pos = start
+        while (pos < end) {
+            val n = input.read(buf, 0, minOf(buf.size.toLong(), end - pos).toInt())
+            if (n < 0) throw IOException("file got shorter while sending")
+            digest.update(buf, 0, n)
+            out?.write(buf, 0, n)
+            pos += n
+            onProgress(pos)
         }
     }
 

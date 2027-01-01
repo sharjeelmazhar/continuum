@@ -445,8 +445,8 @@ class ContinuumService : Service() {
                 { Tls.connect(host, port, Identity.get(), Crypto.unhex(pc.fingerprint)!!) },
                 viewer = Protocol.CAP_MIRROR_VIEW in peerCaps,
             )
-            val features = Features(this, scope, session, peerCaps, pc.name, { uris -> queueFiles(uris) }, mirrorLink) { out, token ->
-                sendDownload(session, pc, out, token)
+            val features = Features(this, scope, session, peerCaps, pc.name, { uris -> queueFiles(uris) }, mirrorLink) { out, token, from ->
+                sendDownload(session, pc, out, token, from)
             }
             features.start()
             try {
@@ -557,15 +557,15 @@ class ContinuumService : Service() {
     }
 
     /** A file the computer is downloading from this phone, streamed raw with a progress notification. */
-    private suspend fun sendDownload(s: Session, pc: PairedComputer, out: io.github.sharjeelmazhar.continuum.feature.Outgoing, token: String) {
+    private suspend fun sendDownload(s: Session, pc: PairedComputer, out: io.github.sharjeelmazhar.continuum.feature.Outgoing, token: String, from: Long) {
         val nm = getSystemService(NotificationManager::class.java)
         val notifId = token.hashCode()
         val title = getString(R.string.sending_one, out.name, pc.name)
-        val poster = ProgressPoster(notifId, title, out.size, 0, upload = true)
+        val poster = ProgressPoster(notifId, title, out.size, from, upload = true)
         try {
             withContext(Dispatchers.IO) {
                 TransferLocks.held(this@ContinuumService) {
-                    FileSender.streamRaw(s.socket.inetAddress.hostAddress!!, s.socket.port, Crypto.unhex(pc.fingerprint)!!, token, out.input, out.size, poster::update)
+                    FileSender.streamRaw(s.socket.inetAddress.hostAddress!!, s.socket.port, Crypto.unhex(pc.fingerprint)!!, token, out.input, out.size, from, poster::update)
                 }
             }
         } finally {

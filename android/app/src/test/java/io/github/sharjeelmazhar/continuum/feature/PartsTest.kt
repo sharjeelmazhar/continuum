@@ -46,4 +46,20 @@ class PartsTest {
     fun fileThatShrinksFails() {
         assertThrows(IOException::class.java) { collect(ByteArray(10), size = 20) }
     }
+
+    @Test
+    fun aResumedDownloadSendsTheRestAndTheHashOfAll() {
+        val data = ByteArray(700_000) { (it * 7).toByte() }
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val input = ByteArrayInputStream(data)
+        val out = java.io.ByteArrayOutputStream()
+        val sender = io.github.sharjeelmazhar.continuum.share.FileSender
+        sender.copyHashed(input, 0, 300_000, md, null) {}
+        var last = 0L
+        sender.copyHashed(input, 300_000, data.size.toLong(), md, out) { last = it }
+        assertArrayEquals(data.copyOfRange(300_000, data.size), out.toByteArray())
+        assertEquals(data.size.toLong(), last)
+        assertArrayEquals(java.security.MessageDigest.getInstance("SHA-256").digest(data), md.digest())
+        assertThrows(IOException::class.java) { sender.copyHashed(ByteArrayInputStream(data), 0, data.size + 1L, md, null) {} }
+    }
 }

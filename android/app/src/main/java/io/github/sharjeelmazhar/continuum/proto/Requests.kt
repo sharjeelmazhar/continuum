@@ -101,6 +101,9 @@ object Limits {
 
     /** Cuts [s] to at most [maxBytes] of UTF-8 without splitting a character. */
     /** A data-connection token from the computer: 32 lowercase hex characters (128 bits). */
+    /** Where to start sending a file of [size] bytes of which the computer has [have] from when it was [then] bytes big. */
+    fun resumeFrom(have: Long, then: Long, size: Long): Long = if (then == size && have in 1 until size) have else 0
+
     fun validToken(t: String) = t.length == 32 && t.all { it in '0'..'9' || it in 'a'..'f' }
 
     fun cutUtf8(s: String, maxBytes: Int): String {
@@ -179,7 +182,14 @@ data class Thumb(val id: Long, val data: String)
 data class PhotosThumbsReply(val req: Long, val items: List<Thumb>)
 
 @Serializable
-data class PhotosFetch(val req: Long, val id: Long, val token: String = "")
+data class PhotosFetch(
+    val req: Long,
+    val id: Long,
+    val token: String = "",
+    /** With a token: the computer has this many bytes of a file of [size] bytes already. */
+    val from: Long = 0,
+    val size: Long = 0,
+)
 
 @Serializable
 data class PhotosFetchReply(
@@ -190,6 +200,8 @@ data class PhotosFetchReply(
     val parts: Int,
     /** The bytes follow on a data connection opened with the request's token, not as parts. */
     val raw: Boolean = false,
+    /** Only with [raw]: the bytes before this aren't sent, as the computer asked. */
+    val from: Long = 0,
 )
 
 @Serializable
@@ -201,7 +213,14 @@ data class PhotosSend(val req: Long, val ids: List<Long> = emptyList())
 // ---- Files ----
 
 @Serializable
-data class FilesRequest(val req: Long, val path: String = "", val token: String = "")
+data class FilesRequest(
+    val req: Long,
+    val path: String = "",
+    val token: String = "",
+    /** As in [PhotosFetch]. */
+    val from: Long = 0,
+    val size: Long = 0,
+)
 
 @Serializable
 data class FileEntry(val name: String, val dir: Boolean, val size: Long, val date: Long, val mime: String)

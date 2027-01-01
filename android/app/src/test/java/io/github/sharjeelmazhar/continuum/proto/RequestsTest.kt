@@ -45,7 +45,7 @@ class RequestsTest {
         assertEquals(setOf("req", "items", "total"), keys(list))
         assertEquals(setOf("id", "name", "mime", "date", "size", "w", "h", "dur"), keys(list["items"]!!.let { (it as kotlinx.serialization.json.JsonArray)[0].jsonObject }))
         assertEquals(setOf("req", "items"), keys(Envelope.of("x", PhotosThumbsReply.serializer(), PhotosThumbsReply(1, listOf(Thumb(1, "AA==")))).body))
-        assertEquals(setOf("req", "name", "mime", "size", "parts", "raw"), keys(Envelope.of("x", PhotosFetchReply.serializer(), PhotosFetchReply(1, "a", "b", 1, 1)).body))
+        assertEquals(setOf("req", "name", "mime", "size", "parts", "raw", "from"), keys(Envelope.of("x", PhotosFetchReply.serializer(), PhotosFetchReply(1, "a", "b", 1, 1)).body))
         assertEquals(setOf("req", "part", "data"), keys(Envelope.of("x", PhotosPart.serializer(), PhotosPart(1, 0, "")).body))
         assertEquals(setOf("req"), keys(Envelope.of("x", Ack.serializer(), Ack(1)).body))
         val err = Envelope.of("x", ErrorReply.serializer(), ErrorReply(1, ErrorReply.PERMISSION)).body
@@ -127,6 +127,10 @@ class RequestsTest {
     @Test
     fun dataTokensMustBe128BitLowercaseHex() {
         assertTrue(Limits.validToken("0123456789abcdef0123456789abcdef"))
+        // A download goes on only in the same file, and only from inside it.
+        assertEquals(40, Limits.resumeFrom(40, 100, 100))
+        assertEquals(0, Limits.resumeFrom(40, 100, 101))
+        for (have in listOf(-1L, 0L, 100L, 200L)) assertEquals(0, Limits.resumeFrom(have, 100, 100))
         assertFalse(Limits.validToken(""))
         assertFalse(Limits.validToken("0123456789ABCDEF0123456789abcdef"))
         assertFalse(Limits.validToken("0123456789abcdef0123456789abcde"))

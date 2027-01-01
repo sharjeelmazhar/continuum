@@ -61,7 +61,7 @@ class Features(
     /** Screen mirroring over this connection. */
     private val mirror: io.github.sharjeelmazhar.continuum.mirror.Mirror.Link,
     /** Streams a download over a data connection opened with the computer's token. */
-    private val sendRaw: suspend (out: Outgoing, token: String) -> Unit,
+    private val sendRaw: suspend (out: Outgoing, token: String, from: Long) -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val photos = Photos(context)
@@ -159,7 +159,7 @@ class Features(
             FeatureType.PHOTOS_FETCH -> {
                 val r = msg.parse(PhotosFetch.serializer())
                 if (!photos.canRead()) return replyError(replyType, req, ErrorReply.PERMISSION)
-                stream(req, replyType, r.token) { photos.fetch(r.id) }
+                stream(req, replyType, r.token, r.from, r.size) { photos.fetch(r.id) }
             }
             FeatureType.PHOTOS_SEND -> {
                 val r = msg.parse(PhotosSend.serializer())
@@ -179,7 +179,7 @@ class Features(
                 val r = msg.parse(FilesRequest.serializer())
                 StoragePaths.segments(r.path)?.takeIf { it.isNotEmpty() } ?: throw BadRequest()
                 if (!storage.canRead()) return replyError(replyType, req, ErrorReply.PERMISSION)
-                stream(req, replyType, r.token) { storage.open(r.path) }
+                stream(req, replyType, r.token, r.from, r.size) { storage.open(r.path) }
             }
             FeatureType.SMS_THREADS -> {
                 val r = msg.parse(SmsThreads.serializer())
@@ -225,7 +225,7 @@ class Features(
      * read from the stream one at a time (a 4 GiB video never sits in memory). Runs on this
      * request's own coroutine, so other requests are answered between the parts.
      */
-    private suspend fun stream(req: Long, replyType: String, token: String, open: () -> Outgoing) {
+    private suspend fun stream(req: Long, replyType: String, token: String, have: Long, then: Long, open: () -> Outgoing) {
         if (!streams.tryAcquire()) return replyError(replyType, req, "busy")
         try {
             open().use { out ->
@@ -235,9 +235,10 @@ class Features(
                 // A computer that sent a token takes the bytes raw on a data connection: no base64,
                 // no frames, as fast as the link goes.
                 val raw = Limits.validToken(token)
-                reply(replyType, PhotosFetchReply.serializer(), PhotosFetchReply(req, Limits.cutUtf8(out.name, 255), out.mime, out.size, parts, raw))
+                val from = if (raw) Limits.resumeFrom(have, then, out.size) else 0
+                reply(replyType, PhotosFetchReply.serializer(), PhotosFetchReply(req, Limits.cutUtf8(out.name, 255), out.mime, out.size, parts, raw, from))
                 if (raw) {
-                    runCatching { sendRaw(out, token) }.onFailure {
+                    runCatching { sendRaw(out, token, from) }.onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
                         Log.i(TAG, "raw download not sent: $it")
                     }
